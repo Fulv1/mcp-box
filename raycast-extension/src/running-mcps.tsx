@@ -13,6 +13,37 @@ import { useCallback, useEffect, useState } from "react";
 import { McpProcessInfo, ProcessReport, inspectProcessesAsync, killProcessesAsync } from "./core/engine";
 import { getExtensionEnginePaths } from "./prefs";
 
+function buildProcessDetailMarkdown(p: McpProcessInfo): string {
+  const lines: string[] = [
+    `## \`${p.logicalName}\``,
+    `**Backend Binary:** \`${p.binaryName}\`  `,
+    `**Resolved Target:** \`${p.targetDetail}\``,
+  ];
+
+  if (p.keystoreVars.length > 0) {
+    lines.push(`**Keystore Secrets (RAM-only):** \`${p.keystoreVars.join("`, `")}\``);
+  }
+
+  lines.push(`\n### Instance Breakdown (${p.instanceCount} running)`);
+  lines.push(`| Role | PID | Host App | Session PID | RAM | Uptime |`);
+  lines.push(`|---|---|---|---|---|---|`);
+  p.siblings.forEach((sib, idx) => {
+    const marker = sib.pid === p.pid ? "**[Selected]**" : idx === 0 ? "Primary" : "Duplicate";
+    const status = idx === 0 ? `${marker} (Keep)` : `${marker} (Extra)`;
+    lines.push(
+      `| ${status} | \`${sib.pid}\` | ${sib.hostApp} | \`#${sib.hostSessionPid}\` | \`${sib.rssMb.toFixed(1)} MB\` | \`${sib.elapsed}\` |`,
+    );
+  });
+
+  if (p.isDuplicate) {
+    lines.push(
+      `\n> **Why are there ${p.instanceCount} instances?** Multiple MCP host apps (or multiple open session windows inside the same app) each spawn their own \`stdio\` process for \`${p.logicalName}\`. Terminating an idle session's extra instance immediately frees RAM without affecting other hosts.`,
+    );
+  }
+
+  return lines.join("\n");
+}
+
 export function RunningMcpProcessesView() {
   const [report, setReport] = useState<ProcessReport | null>(null);
   const [filter, setFilter] = useState<string>("all");
@@ -43,8 +74,8 @@ export function RunningMcpProcessesView() {
   async function handleKillOne(p: McpProcessInfo, force: boolean) {
     if (force) {
       const ok = await confirmAlert({
-        title: `Force-kill ${p.serverName} (PID ${p.pid})?`,
-        message: `Sends SIGKILL to PID ${p.pid} spawned by ${p.hostApp} (~${p.rssMb} MB RAM).`,
+        title: `Force-kill ${p.logicalName} (PID ${p.pid})?`,
+        message: `Sends SIGKILL to PID ${p.pid} (${p.targetDetail}) under ${p.hostApp} session #${p.hostSessionPid} (~${p.rssMb} MB RAM).`,
         primaryAction: { title: "Force Kill (SIGKILL)", style: Alert.ActionStyle.Destructive },
       });
       if (!ok) return;
@@ -54,7 +85,31 @@ export function RunningMcpProcessesView() {
       await killProcessesAsync({ pid: p.pid, force }, paths);
       await showToast({
         style: Toast.Style.Success,
-        title: `Terminated ${p.serverName} (PID ${p.pid}, freed ~${p.rssMb} MB)`,
+        title: `Terminated ${p.logicalName} (PID ${p.pid}, freed ~${p.rssMb} MB)`,
+      });
+      await reload();
+    } catch (e) {
+      await showToast({
+        style: Toast.Style.Failure,
+        title: "Kill failed",
+        message: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }
+
+  async function handleKillAllForLogical(p: McpProcessInfo) {
+    const ok = await confirmAlert({
+      title: `Terminate all ${p.instanceCount} instance(s) of ${p.logicalName}?`,
+      message: `Stops every running instance of ${p.logicalName} across all host apps.`,
+      primaryAction: { title: `Terminate All ${p.logicalName}`, style: Alert.ActionStyle.Destructive },
+    });
+    if (!ok) return;
+    try {
+      const paths = getExtensionEnginePaths();
+      const res = await killProcessesAsync({ serverName: p.logicalName }, paths);
+      await showToast({
+        style: Toast.Style.Success,
+        title: `Terminated ${res.killed.length} instance(s) of ${p.logicalName}`,
       });
       await reload();
     } catch (e) {
@@ -69,8 +124,8 @@ export function RunningMcpProcessesView() {
   async function handleKillDuplicates() {
     if (!report || report.duplicateGroups === 0) return;
     const ok = await confirmAlert({
-      title: `Terminate extra duplicate MCP instances?`,
-      message: `Keeps the primary instance of each server and terminates extra duplicate processes (~${report.reclaimableDuplicateMb} MB reclaimable).`,
+      title: "Terminate extra duplicate MCP instances?",
+      message: `Keeps 1 primary instance per logical MCP server and terminates ${report.processes.length - new Set(report.processes.map((x) => x.logicalName)).size} extra duplicate process(es) (~${report.reclaimableDuplicateMb} MB reclaimable).`,
       primaryAction: { title: "Terminate Extra Duplicates", style: Alert.ActionStyle.Destructive },
     });
     if (!ok) return;
@@ -93,17 +148,20 @@ export function RunningMcpProcessesView() {
 
   const sectionSubtitle = report
     ? `${report.totalProcesses} procs · ${report.totalRssMb} MB total` +
-      (report.duplicateGroups > 0 ? ` · ${report.duplicateGroups} duplicate group(s) (~${report.reclaimableDuplicateMb} MB extra)` : "")
+      (report.duplicateGroups > 0
+        ? ` · ${report.duplicateGroups} duplicate MCPs (~${report.reclaimableDuplicateMb} MB extra)`
+        : "")
     : undefined;
 
   return (
     <List
       isLoading={loading}
-      searchBarPlaceholder="Filter running MCP servers or host apps..."
+      isShowingDetail
+      searchBarPlaceholder="Filter by logical MCP name, endpoint host, binary, or app..."
       searchBarAccessory={
         <List.Dropdown tooltip="Filter Processes" value={filter} onChange={setFilter}>
           <List.Dropdown.Item title="All Running MCP Processes" value="all" />
-          <List.Dropdown.Item title="Multi-Host Duplicates Only" value="duplicates" />
+          <List.Dropdown.Item title="Exact Logical Duplicates Only" value="duplicates" />
         </List.Dropdown>
       }
     >
@@ -115,23 +173,48 @@ export function RunningMcpProcessesView() {
               source: p.isDuplicate ? Icon.ExclamationMark : Icon.MemoryChip,
               tintColor: p.isDuplicate ? Color.Orange : Color.Green,
             }}
-            title={p.serverName}
-            subtitle={`Host: ${p.hostApp} · PID ${p.pid} · up ${p.elapsed}`}
-            keywords={[p.hostApp, String(p.pid), p.serverName]}
+            title={p.logicalName}
+            subtitle={`${p.hostApp} #${p.hostSessionPid}`}
+            keywords={[p.logicalName, p.binaryName, p.targetDetail, p.hostApp, String(p.pid), ...p.keystoreVars]}
             accessories={[
-              ...(p.isDuplicate ? [{ tag: { value: `DUPLICATE ${p.instanceCount}x`, color: Color.Orange } }] : []),
-              { tag: { value: `${p.rssMb.toFixed(1)} MB`, color: p.rssMb > 150 ? Color.Red : Color.Blue } },
-              { text: `${p.cpuPercent.toFixed(1)}% CPU` },
+              ...(p.isDuplicate ? [{ tag: { value: `${p.instanceCount}x`, color: Color.Orange } }] : []),
+              { tag: { value: `${p.rssMb.toFixed(1)} MB`, color: p.rssMb > 120 ? Color.Red : Color.Blue } },
             ]}
+            detail={
+              <List.Item.Detail
+                markdown={buildProcessDetailMarkdown(p)}
+                metadata={
+                  <List.Item.Detail.Metadata>
+                    <List.Item.Detail.Metadata.Label title="Logical MCP" text={p.logicalName} />
+                    <List.Item.Detail.Metadata.Label title="Backend Binary" text={p.binaryName} />
+                    <List.Item.Detail.Metadata.Label title="Target / Endpoint" text={p.targetDetail} />
+                    <List.Item.Detail.Metadata.Separator />
+                    <List.Item.Detail.Metadata.Label title="Selected PID" text={String(p.pid)} />
+                    <List.Item.Detail.Metadata.Label title="Host App & Session" text={`${p.hostApp} (PID #${p.hostSessionPid})`} />
+                    <List.Item.Detail.Metadata.Label title="Memory / CPU" text={`${p.rssMb.toFixed(1)} MB · ${p.cpuPercent.toFixed(1)}% CPU`} />
+                    <List.Item.Detail.Metadata.Label title="Uptime" text={p.elapsed} />
+                  </List.Item.Detail.Metadata>
+                }
+              />
+            }
             actions={
               <ActionPanel>
                 <Action
-                  title="Terminate Process (SIGTERM)"
+                  title={`Terminate This Instance (PID ${p.pid})`}
                   icon={Icon.Stop}
                   onAction={() => void handleKillOne(p, false)}
                 />
+                {p.instanceCount > 1 && (
+                  <Action
+                    title={`Terminate All ${p.instanceCount} Instances of ${p.logicalName}`}
+                    icon={Icon.StopFilled}
+                    style={Action.Style.Destructive}
+                    shortcut={{ modifiers: ["cmd"], key: "backspace" }}
+                    onAction={() => void handleKillAllForLogical(p)}
+                  />
+                )}
                 <Action
-                  title="Force Kill Process (SIGKILL)"
+                  title="Force Kill This Instance (SIGKILL)"
                   icon={Icon.XMarkCircleFilled}
                   style={Action.Style.Destructive}
                   shortcut={{ modifiers: ["ctrl"], key: "x" }}

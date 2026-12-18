@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows [Kee
 - Homebrew tap formula (`brew install Fulv1/tap/mcp-box`).
 - Raycast Store submission (`raycast/extensions`).
 
+## [2.2.0] - 2026-12-18
+
+### Added
+- **Tool-Poisoning & Rug-Pull Lockfile (`mcp-box lock` + `tools.lock.json` + `mcp-box doctor` + Raycast `Cmd+L`)**: inspects live `tools/list` schemas, scans for hidden BiDi/zero-width Unicode, covert `<IMPORTANT>`/`<SYSTEM>` prompt injections, cross-tool shadowing, and credential-path exfiltration directives, and pins canonical SHA-256 per-tool hashes to detect silent post-upgrade Rug-Pulls.
+- **Exact Logical Target Disambiguation & Split-Pane Duplicate Overlay (`mcp-box ps` + Raycast `Running MCP Processes & RAM`)**: resolves generic binaries (`mcp-remote`, multi-profile servers) back to their exact configured MCP server name, remote hostname, Keystore variable names, and host session PID, deduplicates parent `kc exec` wrappers, and displays a full sibling instance breakdown table in Raycast.
+
 ## [2.1.0] - 2026-12-18
 
 ### Added

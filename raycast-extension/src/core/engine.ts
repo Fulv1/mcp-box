@@ -13,16 +13,39 @@ import {
   upsertServerInTarget,
   writeFileAtomic0600,
 } from "./clients";
+import {
+  PoisoningFinding,
+  ServerIntegrityResult,
+  ToolIntegrityStatus,
+  ToolsLockfile,
+  buildLockedServerRecord,
+  defaultLockfilePath,
+  diffAgainstLockedRecord,
+  inspectLiveServerToolsAsync,
+  loadToolsLockfile,
+  saveToolsLockfile,
+  scanToolsForPoisoning,
+} from "./lockfile";
 import { ParsedReadmeServer, parseReadmeMcpSnippet } from "./paste";
 import {
   McpProcessInfo,
+  McpProcessSibling,
   ProcessReport,
+  buildConfiguredServerIndex,
   inspectRunningMcpProcessesAsync,
   killMcpProcessesAsync,
 } from "./processes";
 
-export { parseReadmeMcpSnippet };
-export type { ParsedReadmeServer, McpProcessInfo, ProcessReport };
+export { parseReadmeMcpSnippet, scanToolsForPoisoning };
+export type {
+  ParsedReadmeServer,
+  McpProcessInfo,
+  McpProcessSibling,
+  ProcessReport,
+  PoisoningFinding,
+  ServerIntegrityResult,
+  ToolIntegrityStatus,
+};
 
 export type ServerKind = "npm" | "uv" | "staged" | "other";
 
@@ -83,6 +106,11 @@ export interface ManagedServerInfo {
     arguments: string[];
     environment: Record<string, string>;
   };
+  toolLock: {
+    lockedAt: string;
+    toolCount: number;
+    aggregateSha8: string;
+  } | null;
 }
 
 export interface DoctorEntryResult {
@@ -90,6 +118,12 @@ export interface DoctorEntryResult {
   ok: boolean;
   status: "OK" | "FAILED" | "MISSING";
   latencyMs: number;
+  toolCount: number;
+  integrityStatus: ToolIntegrityStatus;
+  addedTools: string[];
+  removedTools: string[];
+  mutatedTools: string[];
+  poisoningFindings: PoisoningFinding[];
 }
 
 export interface DoctorReport {
@@ -565,7 +599,16 @@ export async function doctorAsync(
     selected = selected.filter((it) => !it.spec.skip);
   }
 
-  // Run handshakes with bounded concurrency (6 at a time) for ~5x speedup without saturating CPU
+  // Pre-check which secrets exist in Keychain in a single ~20ms batch so unconfigured library servers
+  // can still be probed directly for `initialize` + `tools/list` using harmless dummy env placeholders.
+  const allSecretSourceKeys: string[] = [];
+  for (const it of selected) {
+    for (const s of it.spec.secrets || []) allSecretSourceKeys.push(secretSourceKey(s));
+  }
+  const presentSecrets = await batchCheckSecretsPresentAsync(paths.kcService, allSecretSourceKeys);
+  const lockfile: ToolsLockfile = loadToolsLockfile(defaultLockfilePath(paths.manifestPath));
+
+  // Run handshakes + `tools/list` integrity checks with bounded concurrency (6 workers)
   const concurrency = 6;
   const results: DoctorEntryResult[] = new Array(selected.length);
   let cursor = 0;
@@ -579,16 +622,90 @@ export async function doctorAsync(
       try {
         fs.accessSync(wPath, fs.constants.X_OK);
       } catch {
-        results[idx] = { wrapper: w, ok: false, status: "MISSING", latencyMs: 0 };
+        results[idx] = {
+          wrapper: w,
+          ok: false,
+          status: "MISSING",
+          latencyMs: 0,
+          toolCount: 0,
+          integrityStatus: "HANDSHAKE_FAILED",
+          addedTools: [],
+          removedTools: [],
+          mutatedTools: [],
+          poisoningFindings: [],
+        };
         continue;
       }
-      const stdio = buildStdioServerEntry(w, item.spec, paths);
-      const probe = await probeHandshakeAsync(stdio.command, stdio.args, stdio.env);
+
+      const secrets = item.spec.secrets || [];
+      const allSecretsReady = Boolean(paths.kcBin) && secrets.every((s) => presentSecrets.has(secretSourceKey(s)));
+      let spawnCmd: string;
+      let spawnArgs: string[];
+      let spawnEnv: Record<string, string>;
+
+      if (secrets.length > 0 && allSecretsReady) {
+        const stdio = buildStdioServerEntry(w, item.spec, paths);
+        spawnCmd = stdio.command;
+        spawnArgs = stdio.args;
+        spawnEnv = stdio.env || {};
+      } else {
+        spawnCmd = wPath;
+        spawnArgs = [...(item.spec.args || [])];
+        spawnEnv = { ...(item.spec.env || {}) };
+        for (const s of secrets) {
+          const dstKey = s.includes("=") ? s.split("=", 2)[0]! : s;
+          spawnEnv[dstKey] = "mcp_box_schema_probe";
+        }
+      }
+
+      const live = await inspectLiveServerToolsAsync(spawnCmd, spawnArgs, spawnEnv);
+      if (!live.initializeOk) {
+        results[idx] = {
+          wrapper: w,
+          ok: false,
+          status: "FAILED",
+          latencyMs: live.latencyMs,
+          toolCount: 0,
+          integrityStatus: "HANDSHAKE_FAILED",
+          addedTools: [],
+          removedTools: [],
+          mutatedTools: [],
+          poisoningFindings: [],
+        };
+        continue;
+      }
+
+      const poisoningFindings = scanToolsForPoisoning(live.tools);
+      const liveRec = buildLockedServerRecord(live.tools);
+      const lockedRec = lockfile.servers[w];
+
+      let integrityStatus: ToolIntegrityStatus = "UNPINNED";
+      let addedTools: string[] = [];
+      let removedTools: string[] = [];
+      let mutatedTools: string[] = [];
+
+      if (poisoningFindings.length > 0) {
+        integrityStatus = "POISONING_DETECTED";
+      } else if (lockedRec) {
+        const diff = diffAgainstLockedRecord(liveRec, lockedRec);
+        addedTools = diff.addedTools;
+        removedTools = diff.removedTools;
+        mutatedTools = diff.mutatedTools;
+        integrityStatus = diff.match ? "LOCKED_OK" : "RUG_PULL_DRIFT";
+      }
+
+      const integrityOk = integrityStatus === "LOCKED_OK" || integrityStatus === "UNPINNED";
       results[idx] = {
         wrapper: w,
-        ok: probe.ok,
-        status: probe.ok ? "OK" : "FAILED",
-        latencyMs: probe.latencyMs,
+        ok: integrityOk,
+        status: integrityOk ? "OK" : "FAILED",
+        latencyMs: live.latencyMs,
+        toolCount: live.tools.length,
+        integrityStatus,
+        addedTools,
+        removedTools,
+        mutatedTools,
+        poisoningFindings,
       };
     }
   }
@@ -632,6 +749,7 @@ export async function listManagedServersAsync(paths = resolveEnginePaths()): Pro
     }
   }
   const presentSecrets = await batchCheckSecretsPresentAsync(paths.kcService, allSecretSourceKeys);
+  const lockfile = loadToolsLockfile(defaultLockfilePath(paths.manifestPath));
 
   const servers: ManagedServerInfo[] = entries.map((item) => {
     const w = item.wrapper;
@@ -664,6 +782,7 @@ export async function listManagedServersAsync(paths = resolveEnginePaths()): Pro
     }
 
     const stdio = buildStdioServerEntry(w, item.spec, paths);
+    const locked = lockfile.servers[w];
     return {
       name: defaultServerName(w, item.spec),
       wrapper: w,
@@ -681,6 +800,13 @@ export async function listManagedServersAsync(paths = resolveEnginePaths()): Pro
         arguments: stdio.args,
         environment: stdio.env || {},
       },
+      toolLock: locked
+        ? {
+            lockedAt: locked.lockedAt,
+            toolCount: locked.toolCount,
+            aggregateSha8: locked.aggregateSha256.slice(0, 8),
+          }
+        : null,
     };
   });
 
@@ -831,6 +957,13 @@ export async function addServerAsync(
     const hs = await probeHandshakeAsync(stdio.command, stdio.args, stdio.env);
     handshakeOk = hs.ok;
     handshakeMs = hs.latencyMs;
+    if (hs.ok) {
+      try {
+        await lockServerToolsAsync(wrapper, undefined, paths);
+      } catch {
+        // non-fatal if initial lock fails
+      }
+    }
   }
 
   const updatedClients: string[] = [];
@@ -1019,7 +1152,8 @@ export async function importReadmeSnippetAsync(
 export async function inspectProcessesAsync(paths = resolveEnginePaths()): Promise<ProcessReport> {
   const manifest = loadManifest(paths);
   const wrappers = new Set(allManagedEntries(manifest).keys());
-  return inspectRunningMcpProcessesAsync(wrappers, paths.binDir);
+  const configIndex = buildConfiguredServerIndex(loadClientTargets(paths.settingsPath).targets);
+  return inspectRunningMcpProcessesAsync(wrappers, paths.binDir, configIndex);
 }
 
 export async function killProcessesAsync(
@@ -1028,5 +1162,101 @@ export async function killProcessesAsync(
 ) {
   const manifest = loadManifest(paths);
   const wrappers = new Set(allManagedEntries(manifest).keys());
-  return killMcpProcessesAsync(opts, wrappers, paths.binDir);
+  const configIndex = buildConfiguredServerIndex(loadClientTargets(paths.settingsPath).targets);
+  return killMcpProcessesAsync(opts, wrappers, paths.binDir, configIndex);
+}
+
+export async function lockServerToolsAsync(
+  targetWrapper?: string,
+  opts?: { allowWarnings?: boolean },
+  paths = resolveEnginePaths(),
+): Promise<{
+  lockPath: string;
+  lockedCount: number;
+  blockedByPoisoning: Array<{ wrapper: string; findings: PoisoningFinding[] }>;
+  failedHandshakes: string[];
+}> {
+  const manifest = loadManifest(paths);
+  const all = allManagedEntries(manifest);
+  let selected = [...all.values()];
+
+  if (targetWrapper) {
+    const found = findManagedEntry(manifest, targetWrapper);
+    if (!found) throw new Error(`Unknown managed MCP server: "${targetWrapper}"`);
+    selected = [found];
+  } else {
+    selected = selected.filter((it) => !it.spec.skip);
+  }
+
+  const allSecretSourceKeys: string[] = [];
+  for (const it of selected) {
+    for (const s of it.spec.secrets || []) allSecretSourceKeys.push(secretSourceKey(s));
+  }
+  const presentSecrets = await batchCheckSecretsPresentAsync(paths.kcService, allSecretSourceKeys);
+  const lockPath = defaultLockfilePath(paths.manifestPath);
+  const lockfile = loadToolsLockfile(lockPath);
+
+  const blockedByPoisoning: Array<{ wrapper: string; findings: PoisoningFinding[] }> = [];
+  const failedHandshakes: string[] = [];
+  let lockedCount = 0;
+  let cursor = 0;
+  const concurrency = 6;
+
+  async function worker() {
+    while (cursor < selected.length) {
+      const idx = cursor++;
+      const item = selected[idx]!;
+      const w = item.wrapper;
+      const wPath = path.join(paths.binDir, os.platform() === "win32" ? `${w}.cmd` : w);
+      try {
+        fs.accessSync(wPath, fs.constants.X_OK);
+      } catch {
+        failedHandshakes.push(w);
+        continue;
+      }
+
+      const secrets = item.spec.secrets || [];
+      const allSecretsReady = Boolean(paths.kcBin) && secrets.every((s) => presentSecrets.has(secretSourceKey(s)));
+      let spawnCmd = wPath;
+      let spawnArgs = [...(item.spec.args || [])];
+      let spawnEnv: Record<string, string> = { ...(item.spec.env || {}) };
+
+      if (secrets.length > 0 && allSecretsReady) {
+        const stdio = buildStdioServerEntry(w, item.spec, paths);
+        spawnCmd = stdio.command;
+        spawnArgs = stdio.args;
+        spawnEnv = stdio.env || {};
+      } else {
+        for (const s of secrets) {
+          const dstKey = s.includes("=") ? s.split("=", 2)[0]! : s;
+          spawnEnv[dstKey] = "mcp_box_schema_probe";
+        }
+      }
+
+      const live = await inspectLiveServerToolsAsync(spawnCmd, spawnArgs, spawnEnv);
+      if (!live.initializeOk) {
+        failedHandshakes.push(w);
+        continue;
+      }
+
+      const findings = scanToolsForPoisoning(live.tools);
+      if (findings.length > 0 && !opts?.allowWarnings) {
+        blockedByPoisoning.push({ wrapper: w, findings });
+        continue;
+      }
+
+      lockfile.servers[w] = buildLockedServerRecord(live.tools);
+      lockedCount += 1;
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, selected.length) }, () => worker()));
+  saveToolsLockfile(lockPath, lockfile);
+
+  return {
+    lockPath,
+    lockedCount,
+    blockedByPoisoning,
+    failedHandshakes,
+  };
 }

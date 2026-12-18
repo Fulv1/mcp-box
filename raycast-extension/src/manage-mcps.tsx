@@ -21,6 +21,7 @@ import {
   doctorAsync,
   exportRaycastBundleAsync,
   listManagedServersAsync,
+  lockServerToolsAsync,
   removeServerSync,
   toggleClientSync,
   upgradeAllAsync,
@@ -120,10 +121,36 @@ export default function Command() {
       if (!r) throw new Error("Empty probe result");
       setProbes((prev) => ({ ...prev, [s.wrapper]: r }));
       toast.style = r.ok ? Toast.Style.Success : Toast.Style.Failure;
-      toast.title = r.ok ? `${s.wrapper}: OK (${r.latencyMs} ms)` : `${s.wrapper}: handshake failed`;
+      toast.title = r.ok
+        ? `${s.wrapper}: OK (${r.toolCount} tools, ${r.integrityStatus === "LOCKED_OK" ? "locked ✓" : "unpinned"}, ${r.latencyMs} ms)`
+        : `${s.wrapper}: ${r.integrityStatus}`;
     } catch (e) {
       toast.style = Toast.Style.Failure;
       toast.title = "Handshake error";
+      toast.message = e instanceof Error ? e.message : String(e);
+    }
+  }
+
+  async function handleLockOne(s: ManagedServerInfo) {
+    const toast = await showToast({ style: Toast.Style.Animated, title: `Pinning tool schemas for ${s.wrapper}...` });
+    try {
+      const paths = getExtensionEnginePaths();
+      const res = await lockServerToolsAsync(s.wrapper, undefined, paths);
+      if (res.blockedByPoisoning.length > 0) {
+        toast.style = Toast.Style.Failure;
+        toast.title = `Blocked: tool-poisoning pattern detected in ${s.wrapper}`;
+        toast.message = res.blockedByPoisoning[0]?.findings[0]?.summary;
+      } else if (res.lockedCount === 0) {
+        toast.style = Toast.Style.Failure;
+        toast.title = `Could not query tools/list from ${s.wrapper}`;
+      } else {
+        toast.style = Toast.Style.Success;
+        toast.title = `Locked tool schemas for ${s.wrapper}`;
+      }
+      await reload();
+    } catch (e) {
+      toast.style = Toast.Style.Failure;
+      toast.title = "Lock failed";
       toast.message = e instanceof Error ? e.message : String(e);
     }
   }
@@ -248,6 +275,9 @@ export default function Command() {
             subtitle={s.kind}
             keywords={[s.wrapper, s.package || "", s.source || "", ...s.secrets.map((sec) => sec.sourceKey)]}
             accessories={[
+              ...(s.toolLock
+                ? [{ icon: Icon.Lock, tag: { value: `${s.toolLock.toolCount} tools`, color: Color.Green } }]
+                : []),
               ...(probe ? [{ tag: { value: `${probe.latencyMs}ms`, color: probe.ok ? Color.Green : Color.Red } }] : []),
               {
                 tag: {
@@ -263,6 +293,14 @@ export default function Command() {
                   <List.Item.Detail.Metadata>
                     <List.Item.Detail.Metadata.Label title="Wrapper" text={s.wrapperPath} />
                     <List.Item.Detail.Metadata.Label title="Runtime" text={s.kind.toUpperCase()} />
+                    <List.Item.Detail.Metadata.Label
+                      title="Tool Lock (Anti-Rug-Pull)"
+                      text={
+                        s.toolLock
+                          ? `Locked (${s.toolLock.toolCount} tools · ${s.toolLock.aggregateSha8})`
+                          : "Unpinned (press Cmd+L to lock)"
+                      }
+                    />
                     <List.Item.Detail.Metadata.Separator />
                     <List.Item.Detail.Metadata.TagList title="MCP Hosts">
                       {clientEntries.map(([cid, st]) => (
@@ -294,7 +332,13 @@ export default function Command() {
             actions={
               <ActionPanel>
                 <ActionPanel.Section title="Health & MCP Hosts">
-                  <Action title="Test Handshake (Doctor)" icon={Icon.Heartbeat} onAction={() => void handleProbe(s)} />
+                  <Action title="Test Handshake & Verify Lockfile" icon={Icon.Heartbeat} onAction={() => void handleProbe(s)} />
+                  <Action
+                    title="Lock / Approve Tool Schemas (Anti-Rug-Pull)"
+                    icon={Icon.Lock}
+                    shortcut={{ modifiers: ["cmd"], key: "l" }}
+                    onAction={() => void handleLockOne(s)}
+                  />
                   {clientEntries.map(([cid, st], idx) => {
                     const keyEq = SHORTCUT_KEYS[idx];
                     return (

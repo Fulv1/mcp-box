@@ -1,23 +1,40 @@
 import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
+import { McpClientTarget, readServersFromTarget } from "./clients.js";
 
 /**
  * Live MCP process inspector & duplicate detector.
- * Security invariant: NEVER returns raw command-line arguments in `McpProcessInfo`
- * so legacy third-party servers passing tokens on argv can never leak through `ps`.
+ *
+ * Resolves generic worker binaries (`mcp-remote`, multi-profile connectors,
+ * `server-filesystem`, etc.) back to their exact configured logical MCP server name
+ * (`slack-workspace`, `secops-prod`, `network-readonly`, etc.) and host session
+ * without EVER exposing secret values or raw command-line strings.
  */
+
+export interface McpProcessSibling {
+  pid: number;
+  hostApp: string;
+  hostSessionPid: number;
+  rssMb: number;
+  elapsed: string;
+}
 
 export interface McpProcessInfo {
   pid: number;
   ppid: number;
-  serverName: string;
+  logicalName: string;
+  binaryName: string;
+  targetDetail: string;
+  keystoreVars: string[];
   hostApp: string;
+  hostSessionPid: number;
   rssMb: number;
   cpuPercent: number;
   elapsed: string;
   isDuplicate: boolean;
   instanceCount: number;
+  siblings: McpProcessSibling[];
 }
 
 export interface ProcessReport {
@@ -26,6 +43,14 @@ export interface ProcessReport {
   duplicateGroups: number;
   reclaimableDuplicateMb: number;
   processes: McpProcessInfo[];
+}
+
+export interface ConfiguredServerIndexEntry {
+  logicalName: string;
+  remoteHost?: string;
+  keystoreVars: string[];
+  wrapperBase?: string;
+  dirHint?: string;
 }
 
 interface RawPsRow {
@@ -37,13 +62,59 @@ interface RawPsRow {
   command: string;
 }
 
-const WRAPPER_INTERMEDIATES = new Set([
-  "kc",
-  "sh",
-  "bash",
-  "zsh",
-  "prompt_security_mcp",
-]);
+const SHELL_INTERMEDIATES = new Set(["kc", "sh", "bash", "zsh", "prompt_security_mcp", "disclaimer"]);
+
+export function buildConfiguredServerIndex(targets: Record<string, McpClientTarget>): ConfiguredServerIndexEntry[] {
+  const seen = new Map<string, ConfiguredServerIndexEntry>();
+  for (const target of Object.values(targets)) {
+    const rawMap = readServersFromTarget(target);
+    for (const [logicalName, rawVal] of Object.entries(rawMap)) {
+      if (!rawVal || typeof rawVal !== "object" || seen.has(logicalName)) continue;
+      const obj = rawVal as Record<string, unknown>;
+      const cmd = typeof obj.command === "string" ? obj.command : "";
+      const args = Array.isArray(obj.args) ? obj.args.map(String) : [];
+      const allTokens = [cmd, ...args].filter(Boolean);
+
+      let remoteHost: string | undefined;
+      const keystoreVars: string[] = [];
+      let wrapperBase: string | undefined;
+      let dirHint: string | undefined;
+
+      if (typeof obj.url === "string") {
+        try {
+          remoteHost = new URL(obj.url).host;
+        } catch {
+          // ignore
+        }
+      }
+
+      const execIdx = args.indexOf("exec");
+      const sepIdx = args.indexOf("--");
+      if ((path.basename(cmd) === "kc" || cmd.includes("kc-keychain")) && execIdx === 0 && sepIdx > 1) {
+        for (const spec of args.slice(1, sepIdx)) {
+          keystoreVars.push(spec.includes("=") ? spec.split("=", 2)[1]! : spec);
+        }
+      }
+
+      for (const tok of allTokens) {
+        if (tok.startsWith("https://") || tok.startsWith("http://")) {
+          try {
+            remoteHost = new URL(tok).host;
+          } catch {
+            // ignore
+          }
+        } else if (tok.includes("/.local/bin/")) {
+          wrapperBase = path.basename(tok);
+        } else if (tok.startsWith("/") && !tok.includes("/bin/") && !tok.includes("node_modules") && !tok.endsWith(".json") && !tok.endsWith(".js") && !tok.endsWith(".py")) {
+          dirHint = path.basename(tok);
+        }
+      }
+
+      seen.set(logicalName, { logicalName, remoteHost, keystoreVars, wrapperBase, dirHint });
+    }
+  }
+  return [...seen.values()];
+}
 
 function execPsAsync(): Promise<string> {
   if (os.platform() === "win32") return Promise.resolve("");
@@ -64,32 +135,51 @@ export function parsePsRows(psOutput: string): Map<number, RawPsRow> {
     if (!line) continue;
     const m = line.match(/^(\d+)\s+(\d+)\s+(\d+)\s+([\d.]+)\s+(\S+)\s+(.+)$/);
     if (!m) continue;
-    const pid = Number(m[1]);
-    const ppid = Number(m[2]);
-    const rssKb = Number(m[3]);
-    const cpu = Number(m[4]);
-    const etime = m[5]!;
-    const command = m[6]!;
-    map.set(pid, { pid, ppid, rssKb, cpu, etime, command });
+    map.set(Number(m[1]), {
+      pid: Number(m[1]),
+      ppid: Number(m[2]),
+      rssKb: Number(m[3]),
+      cpu: Number(m[4]),
+      etime: m[5]!,
+      command: m[6]!,
+    });
   }
   return map;
 }
 
-function inferMcpServerName(cmd: string, managedWrappers: Set<string>, binDir: string): string | null {
+function isKcExecProcess(cmd: string): boolean {
+  if (cmd.includes("kc-keychain/dist/cli.js") && /\bexec\b/.test(cmd)) return true;
+  const toks = cmd.trim().split(/\s+/);
+  return path.basename(toks[0] || "") === "kc" && toks[1] === "exec";
+}
+
+function extractKcExecVars(cmd: string): string[] {
+  const toks = cmd.trim().split(/\s+/);
+  const execIdx = toks.indexOf("exec");
+  const sepIdx = toks.indexOf("--");
+  if (execIdx < 0 || sepIdx <= execIdx) return [];
+  const out: string[] = [];
+  for (const raw of toks.slice(execIdx + 1, sepIdx)) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*(=[A-Za-z_][A-Za-z0-9_]*)?$/.test(raw)) {
+      out.push(raw.includes("=") ? raw.split("=", 2)[1]! : raw);
+    }
+  }
+  return out;
+}
+
+function inferBinaryName(cmd: string, managedWrappers: Set<string>, binDir: string): string | null {
+  if (isKcExecProcess(cmd)) return null;
   const tokens = cmd.split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return null;
   const firstBase = path.basename(tokens[0]!);
-
-  // Skip pure intermediate launchers (their child Node/Python worker holds the real RSS)
-  if (WRAPPER_INTERMEDIATES.has(firstBase)) return null;
-  // Skip mcp-box itself (`mcp-box ps` / `mcp-box doctor`)
+  if (SHELL_INTERMEDIATES.has(firstBase)) return null;
   if (tokens.some((t) => t.includes("mcp-box-runtime") || t.endsWith("/mcp-box"))) return null;
 
   for (const tok of tokens) {
     const clean = tok.replace(/^["']|["']$/g, "");
     if (!clean || clean.startsWith("-")) continue;
     const base = path.basename(clean);
-    if (base === "prompt_security_mcp" || WRAPPER_INTERMEDIATES.has(base)) continue;
+    if (SHELL_INTERMEDIATES.has(base)) continue;
     if (managedWrappers.has(base)) return base;
     if (clean.startsWith(binDir + path.sep) && (base.includes("mcp") || managedWrappers.has(base))) {
       return base;
@@ -119,51 +209,169 @@ function inferMcpServerName(cmd: string, managedWrappers: Set<string>, binDir: s
   return null;
 }
 
-function resolveHostApp(pid: number, table: Map<number, RawPsRow>): string {
-  let cur = table.get(pid)?.ppid ?? 0;
+function resolveLineageContext(
+  pid: number,
+  binaryName: string,
+  table: Map<number, RawPsRow>,
+  configIndex: ConfiguredServerIndexEntry[],
+): {
+  logicalName: string;
+  targetDetail: string;
+  keystoreVars: string[];
+  hostApp: string;
+  hostSessionPid: number;
+  extraWrapperRssKb: number;
+} {
+  let guardLogicalName: string | undefined;
+  let remoteHost: string | undefined;
+  let dirHint: string | undefined;
+  const keystoreVars: string[] = [];
+  let hostApp = "background / launchd";
+  let hostSessionPid = 0;
+  let extraWrapperRssKb = 0;
+
+  let cur: number | undefined = pid;
   let hops = 0;
-  while (cur > 1 && hops < 25) {
+  while (cur && cur > 1 && hops < 25) {
     const row = table.get(cur);
     if (!row) break;
-    const appMatch = row.command.match(/\/Applications\/([^/]+)\.app\/Contents\/MacOS\//);
+
+    if (cur !== pid && isKcExecProcess(row.command)) {
+      extraWrapperRssKb += row.rssKb;
+      for (const v of extractKcExecVars(row.command)) {
+        if (!keystoreVars.includes(v)) keystoreVars.push(v);
+      }
+    }
+
+    const toks = row.command.trim().split(/\s+/);
+    const exeBase = path.basename(toks[0] || "");
+    if (exeBase === "prompt_security_mcp" && toks.length >= 3 && /^[A-Za-z0-9_.-]+$/.test(toks[2]!)) {
+      guardLogicalName = guardLogicalName || toks[2]!;
+    }
+
+    if (hops <= 3) {
+      for (const t of toks.slice(1)) {
+        const clean = t.replace(/^["']|["']$/g, "");
+        if (!remoteHost && (clean.startsWith("https://") || clean.startsWith("http://"))) {
+          try {
+            remoteHost = new URL(clean).host;
+          } catch {
+            // ignore malformed URL
+          }
+        } else if (
+          !dirHint &&
+          (binaryName.includes("filesystem") || binaryName.includes("obsidian-vault")) &&
+          clean.startsWith("/") &&
+          !clean.includes("node_modules") &&
+          !clean.endsWith(".js")
+        ) {
+          dirHint = path.basename(clean);
+        }
+      }
+    }
+
+    const appMatch = row.command.match(/\/Applications\/([^/]+)\.app\/Contents\/MacOS\/([^/\s]+)/);
     if (appMatch?.[1] && !row.command.includes("Helper")) {
-      return appMatch[1];
+      hostApp = appMatch[1];
+      if (!hostSessionPid) hostSessionPid = row.pid;
+      break;
     }
-    const binBase = path.basename(row.command.split(/\s+/)[0] || "");
-    if (["tmux", "fish", "zsh", "bash", "iTerm2", "Terminal", "Warp", "Ghostty"].includes(binBase)) {
-      return binBase;
+    if (row.ppid > 1 && !hostSessionPid) {
+      const parentRow = table.get(row.ppid);
+      if (parentRow && /\/Applications\/([^/]+)\.app\/Contents\/MacOS\//.test(parentRow.command)) {
+        hostSessionPid = row.pid;
+      }
     }
+    if (["tmux", "fish", "zsh", "bash"].includes(exeBase) && !hostSessionPid) {
+      hostSessionPid = row.pid;
+      if (hostApp === "background / launchd") {
+        hostApp = exeBase;
+      }
+    }
+
     cur = row.ppid;
     hops++;
   }
-  return "background / launchd";
+
+  // Resolve exact logical MCP server name:
+  // 1. Explicit guard wrapper argument (100% exact when present)
+  let logicalName = guardLogicalName;
+
+  // 2. Match against configured client entries by (keystoreVars + binary) or (remoteHost)
+  if (!logicalName && keystoreVars.length > 0) {
+    const byVars = configIndex.find(
+      (c) => c.keystoreVars.length > 0 && c.keystoreVars.every((v) => keystoreVars.includes(v)),
+    );
+    if (byVars) logicalName = byVars.logicalName;
+  }
+  if (!logicalName && remoteHost) {
+    const hostMatches = configIndex.filter((c) => c.remoteHost === remoteHost);
+    if (hostMatches.length === 1) {
+      logicalName = hostMatches[0]!.logicalName;
+    } else if (hostMatches.length > 1) {
+      logicalName = `mcp-remote (${remoteHost})`;
+    } else {
+      logicalName = `mcp-remote (${remoteHost})`;
+    }
+  }
+  if (!logicalName) {
+    const byWrapper = configIndex.filter((c) => c.wrapperBase === binaryName);
+    if (byWrapper.length === 1) {
+      logicalName = byWrapper[0]!.logicalName;
+    }
+  }
+  if (!logicalName) {
+    logicalName = binaryName.replace(/-mcp$/, "");
+  }
+
+  // Build crisp, human-readable target detail (zero secrets!)
+  const detailParts: string[] = [];
+  if (logicalName !== binaryName) {
+    detailParts.push(binaryName);
+  }
+  if (remoteHost) {
+    detailParts.push(`-> ${remoteHost}`);
+  } else if (dirHint) {
+    detailParts.push(`-> ${dirHint}`);
+  }
+  if (keystoreVars.length > 0) {
+    detailParts.push(`kc:${keystoreVars[0]}${keystoreVars.length > 1 ? `+${keystoreVars.length - 1}` : ""}`);
+  }
+
+  return {
+    logicalName,
+    targetDetail: detailParts.join(" ") || binaryName,
+    keystoreVars,
+    hostApp,
+    hostSessionPid: hostSessionPid || (table.get(pid)?.ppid ?? 0),
+    extraWrapperRssKb,
+  };
 }
 
 export function analyzeMcpProcessesFromPs(
   psOutput: string,
   managedWrappers: Set<string>,
   binDir: string,
+  configIndex: ConfiguredServerIndexEntry[] = [],
 ): ProcessReport {
   const table = parsePsRows(psOutput);
-  const candidates = new Map<number, { row: RawPsRow; serverName: string }>();
+  const candidates = new Map<number, { row: RawPsRow; binaryName: string }>();
 
   for (const row of table.values()) {
     if (row.pid === process.pid) continue;
-    const sname = inferMcpServerName(row.command, managedWrappers, binDir);
-    if (sname) {
-      candidates.set(row.pid, { row, serverName: sname });
+    const bname = inferBinaryName(row.command, managedWrappers, binDir);
+    if (bname) {
+      candidates.set(row.pid, { row: { ...row }, binaryName: bname });
     }
   }
 
-  // Deduplicate parent->child wrapper pairs (keep leaf worker holding actual server runtime, or sum child RSS into parent)
-  // If a candidate's parent is ALSO a candidate for the same serverName, drop the thin parent wrapper
+  // Fold parent->child pairs of the same MCP server binary (e.g. shell wrapper -> node/python worker)
   for (const [pid, item] of [...candidates.entries()]) {
     let p = item.row.ppid;
     let depth = 0;
     while (p > 1 && depth < 5) {
       const parentCand = candidates.get(p);
-      if (parentCand && parentCand.serverName === item.serverName) {
-        // Keep the child worker and fold parent's small RSS in, or drop thin wrapper parent
+      if (parentCand && parentCand.binaryName === item.binaryName) {
         item.row.rssKb += parentCand.row.rssKb;
         candidates.delete(p);
         break;
@@ -173,11 +381,31 @@ export function analyzeMcpProcessesFromPs(
     }
   }
 
-  const byServer = new Map<string, number[]>();
-  for (const [pid, item] of candidates) {
-    const list = byServer.get(item.serverName) || [];
-    list.push(pid);
-    byServer.set(item.serverName, list);
+  const enriched = [...candidates.values()].map(({ row, binaryName }) => {
+    const ctx = resolveLineageContext(row.pid, binaryName, table, configIndex);
+    const totalKb = row.rssKb + ctx.extraWrapperRssKb;
+    return {
+      pid: row.pid,
+      ppid: row.ppid,
+      logicalName: ctx.logicalName,
+      binaryName,
+      targetDetail: ctx.targetDetail,
+      keystoreVars: ctx.keystoreVars,
+      hostApp: ctx.hostApp,
+      hostSessionPid: ctx.hostSessionPid,
+      rssKb: totalKb,
+      rssMb: Math.round((totalKb / 1024) * 10) / 10,
+      cpuPercent: row.cpu,
+      elapsed: row.etime,
+    };
+  });
+
+  // Group duplicates STRICTLY by `logicalName` (never lumping distinct tenants or RO/FW profiles together!)
+  const byLogical = new Map<string, typeof enriched>();
+  for (const item of enriched) {
+    const list = byLogical.get(item.logicalName) || [];
+    list.push(item);
+    byLogical.set(item.logicalName, list);
   }
 
   const processes: McpProcessInfo[] = [];
@@ -185,35 +413,45 @@ export function analyzeMcpProcessesFromPs(
   let duplicateGroups = 0;
   let reclaimableDuplicateMb = 0;
 
-  for (const [sname, pids] of byServer) {
-    const items = pids
-      .map((id) => candidates.get(id)!)
-      .sort((a, b) => b.row.rssKb - a.row.rssKb);
-    const isDup = items.length > 1;
+  for (const [, group] of byLogical) {
+    group.sort((a, b) => b.rssKb - a.rssKb || a.pid - b.pid);
+    const isDup = group.length > 1;
     if (isDup) {
       duplicateGroups += 1;
-      for (const extra of items.slice(1)) {
-        reclaimableDuplicateMb += extra.row.rssKb / 1024;
+      for (const extra of group.slice(1)) {
+        reclaimableDuplicateMb += extra.rssKb / 1024;
       }
     }
-    for (const it of items) {
-      const mb = Math.round((it.row.rssKb / 1024) * 10) / 10;
-      totalRssMb += mb;
+    const siblings: McpProcessSibling[] = group.map((g) => ({
+      pid: g.pid,
+      hostApp: g.hostApp,
+      hostSessionPid: g.hostSessionPid,
+      rssMb: g.rssMb,
+      elapsed: g.elapsed,
+    }));
+
+    for (const g of group) {
+      totalRssMb += g.rssMb;
       processes.push({
-        pid: it.row.pid,
-        ppid: it.row.ppid,
-        serverName: sname,
-        hostApp: resolveHostApp(it.row.pid, table),
-        rssMb: mb,
-        cpuPercent: it.row.cpu,
-        elapsed: it.row.etime,
+        pid: g.pid,
+        ppid: g.ppid,
+        logicalName: g.logicalName,
+        binaryName: g.binaryName,
+        targetDetail: g.targetDetail,
+        keystoreVars: g.keystoreVars,
+        hostApp: g.hostApp,
+        hostSessionPid: g.hostSessionPid,
+        rssMb: g.rssMb,
+        cpuPercent: g.cpuPercent,
+        elapsed: g.elapsed,
         isDuplicate: isDup,
-        instanceCount: items.length,
+        instanceCount: group.length,
+        siblings,
       });
     }
   }
 
-  processes.sort((a, b) => b.rssMb - a.rssMb || a.serverName.localeCompare(b.serverName));
+  processes.sort((a, b) => b.rssMb - a.rssMb || a.logicalName.localeCompare(b.logicalName));
   return {
     totalProcesses: processes.length,
     totalRssMb: Math.round(totalRssMb * 10) / 10,
@@ -226,17 +464,19 @@ export function analyzeMcpProcessesFromPs(
 export async function inspectRunningMcpProcessesAsync(
   managedWrappers: Set<string>,
   binDir: string,
+  configIndex: ConfiguredServerIndexEntry[] = [],
 ): Promise<ProcessReport> {
   const out = await execPsAsync();
-  return analyzeMcpProcessesFromPs(out, managedWrappers, binDir);
+  return analyzeMcpProcessesFromPs(out, managedWrappers, binDir, configIndex);
 }
 
 export async function killMcpProcessesAsync(
   opts: { pid?: number; serverName?: string; duplicatesOnly?: boolean; force?: boolean },
   managedWrappers: Set<string>,
   binDir: string,
-): Promise<{ killed: Array<{ pid: number; serverName: string; hostApp: string; rssMb: number }> }> {
-  const report = await inspectRunningMcpProcessesAsync(managedWrappers, binDir);
+  configIndex: ConfiguredServerIndexEntry[] = [],
+): Promise<{ killed: Array<{ pid: number; logicalName: string; hostApp: string; rssMb: number }> }> {
+  const report = await inspectRunningMcpProcessesAsync(managedWrappers, binDir, configIndex);
   let targets: McpProcessInfo[] = [];
 
   if (opts.pid !== undefined) {
@@ -246,19 +486,21 @@ export async function killMcpProcessesAsync(
     }
     targets = [match];
   } else if (opts.duplicatesOnly) {
-    // Keep the first instance per serverName, terminate extra duplicate instances
     const seen = new Set<string>();
     for (const p of report.processes) {
-      if (seen.has(p.serverName)) {
+      if (seen.has(p.logicalName)) {
         targets.push(p);
       } else {
-        seen.add(p.serverName);
+        seen.add(p.logicalName);
       }
     }
   } else if (opts.serverName) {
     const q = opts.serverName.toLowerCase();
     targets = report.processes.filter(
-      (p) => p.serverName.toLowerCase() === q || p.serverName.toLowerCase() === `${q}-mcp`,
+      (p) =>
+        p.logicalName.toLowerCase() === q ||
+        p.binaryName.toLowerCase() === q ||
+        p.binaryName.toLowerCase() === `${q}-mcp`,
     );
     if (targets.length === 0) {
       throw new Error(`No running MCP process matches "${opts.serverName}".`);
@@ -266,11 +508,11 @@ export async function killMcpProcessesAsync(
   }
 
   const sig: NodeJS.Signals = opts.force ? "SIGKILL" : "SIGTERM";
-  const killed: Array<{ pid: number; serverName: string; hostApp: string; rssMb: number }> = [];
+  const killed: Array<{ pid: number; logicalName: string; hostApp: string; rssMb: number }> = [];
   for (const t of targets) {
     try {
       process.kill(t.pid, sig);
-      killed.push({ pid: t.pid, serverName: t.serverName, hostApp: t.hostApp, rssMb: t.rssMb });
+      killed.push({ pid: t.pid, logicalName: t.logicalName, hostApp: t.hostApp, rssMb: t.rssMb });
     } catch {
       // already exited
     }

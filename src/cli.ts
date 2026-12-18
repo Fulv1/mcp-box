@@ -13,6 +13,7 @@ import {
   killProcessesAsync,
   listManagedServersAsync,
   loadManifest,
+  lockServerToolsAsync,
   removeServerSync,
   resolveEnginePaths,
   rewrapNpmServers,
@@ -21,23 +22,24 @@ import {
   upgradeAllAsync,
 } from "./core/engine.js";
 
-export const MCP_BOX_VERSION = "2.1.0";
+export const MCP_BOX_VERSION = "2.2.0";
 
 const HELP_TEXT = `mcp-box ${MCP_BOX_VERSION} - Local MCP package manager, parallel health doctor & client configurator
 
 Commands:
-  mcp-box list [--json]                  List managed MCP servers, secret presence & active clients
-  mcp-box add <name> [options] [--json]  Install npm/uv MCP server, test handshake & register in clients
+  mcp-box list [--json]                  List managed MCP servers, tool-lock status & active clients
+  mcp-box add <name> [options] [--json]  Install npm/uv MCP server, pin tool schemas & sync clients
   mcp-box paste [--file <p>] [--to ...]  Import npx/uvx server(s) from a pasted README JSON/JSONC snippet
   mcp-box export-raycast [--out <path>]  Generate zero-secret bundle for Raycast 'Import MCP Servers'
-  mcp-box ps [--duplicates] [--json]     Inspect live MCP processes, RAM usage, host apps & duplicates
+  mcp-box lock [name] [--allow-warnings] Pin SHA-256 tool schemas into tools.lock.json (anti-rug-pull)
+  mcp-box ps [--duplicates] [--json]     Inspect live MCP processes, exact logical target, RAM & duplicates
   mcp-box kill <name|--pid N|--duplicates> [--force]
                                          Terminate running MCP server process(es) or duplicate instances
   mcp-box remove <name> [options]        Remove server from clients, wrapper dir & manifest
   mcp-box toggle-client <name> <client>  Enable or disable an existing managed server in one client
   mcp-box rewrap                         Regenerate wrapper executables from manifest.json (offline)
   mcp-box upgrade [--json]               Upgrade npm & uv packages, re-stage git sources & rewrap
-  mcp-box doctor [name] [--json]         Parallel JSON-RPC initialize handshakes + config drift audit
+  mcp-box doctor [name] [--json]         Parallel JSON-RPC handshakes + Rug-Pull/Poisoning + drift audit
   mcp-box audit [--json]                 Flag cold npx/uvx or ~/Documents paths in client configs
   mcp-box adopt                          Install npx packages flagged by audit & rewrite configs
   mcp-box version                        Print mcp-box version
@@ -223,15 +225,40 @@ export async function runCli(argv = process.argv.slice(2)): Promise<number> {
         console.log("  no matching MCP processes running");
         return 0;
       }
-      console.log(`${"PID".padStart(7)}  ${"SERVER".padEnd(28)} ${"HOST APP".padEnd(20)} ${"RAM".padStart(8)}  ${"CPU".padStart(5)}  ${"ELAPSED".padEnd(10)} STATUS`);
-      console.log("-".repeat(92));
+      console.log(
+        `${"PID".padStart(7)}  ${"LOGICAL MCP".padEnd(24)} ${"TARGET / BACKEND".padEnd(32)} ${"HOST (#SESSION)".padEnd(20)} ${"RAM".padStart(8)}  STATUS`,
+      );
+      console.log("-".repeat(108));
       for (const p of rows) {
         const dupBadge = p.isDuplicate ? `DUPLICATE (${p.instanceCount}x)` : "ok";
+        const hostCol = `${p.hostApp} (#${p.hostSessionPid})`.slice(0, 20);
+        const tgtCol = p.targetDetail.slice(0, 32);
         console.log(
-          `${String(p.pid).padStart(7)}  ${p.serverName.padEnd(28)} ${p.hostApp.padEnd(20)} ${(p.rssMb.toFixed(1) + " MB").padStart(8)}  ${(p.cpuPercent.toFixed(1) + "%").padStart(5)}  ${p.elapsed.padEnd(10)} ${dupBadge}`,
+          `${String(p.pid).padStart(7)}  ${p.logicalName.slice(0, 24).padEnd(24)} ${tgtCol.padEnd(32)} ${hostCol.padEnd(20)} ${(p.rssMb.toFixed(1) + " MB").padStart(8)}  ${dupBadge}`,
         );
       }
       return 0;
+    }
+
+    if (cmd === "lock") {
+      const allowWarnings = rest.includes("--allow-warnings");
+      const target = rest.find((a) => !a.startsWith("-"));
+      const res = await lockServerToolsAsync(target, { allowWarnings }, paths);
+      if (asJson) {
+        console.log(JSON.stringify({ ok: res.blockedByPoisoning.length === 0, ...res }));
+      } else {
+        console.log(`Pinned tool schemas for ${res.lockedCount} server(s) in ${res.lockPath}`);
+        for (const b of res.blockedByPoisoning) {
+          console.log(`  BLOCKED (poisoning suspect) ${b.wrapper}:`);
+          for (const f of b.findings) {
+            console.log(`    - [${f.severity.toUpperCase()}] tool '${f.toolName}' (${f.field}): ${f.summary}`);
+          }
+        }
+        if (res.failedHandshakes.length > 0) {
+          console.log(`  skipped unreachable: ${res.failedHandshakes.join(", ")}`);
+        }
+      }
+      return res.blockedByPoisoning.length === 0 ? 0 : 1;
     }
 
     if (cmd === "kill") {
@@ -248,7 +275,7 @@ export async function runCli(argv = process.argv.slice(2)): Promise<number> {
         console.log(JSON.stringify({ ok: true, ...res }));
       } else {
         for (const k of res.killed) {
-          console.log(`  terminated PID ${k.pid} (${k.serverName} under ${k.hostApp}, ~${k.rssMb} MB)`);
+          console.log(`  terminated PID ${k.pid} (${k.logicalName} under ${k.hostApp}, ~${k.rssMb} MB)`);
         }
         if (res.killed.length === 0) console.log("  no matching MCP processes to terminate");
       }
@@ -318,14 +345,28 @@ export async function runCli(argv = process.argv.slice(2)): Promise<number> {
       return 0;
     }
 
-    if (cmd === "doctor") {
+    if (cmd === "doctor" || cmd === "verify") {
       const rep = await doctorAsync(rest[0], paths);
       if (asJson) {
         console.log(JSON.stringify(rep));
       } else {
         for (const r of rep.results) {
           const sec = (r.latencyMs / 1000).toFixed(1).padStart(4);
-          console.log(`  ${r.ok ? "ok     " : "FAILED "} ${r.wrapper.padEnd(28)} ${sec}s`);
+          let lockBadge = `${r.toolCount} tools (unpinned)`;
+          if (r.integrityStatus === "LOCKED_OK") lockBadge = `LOCKED (${r.toolCount} tools)`;
+          else if (r.integrityStatus === "RUG_PULL_DRIFT") {
+            const delta = [
+              ...r.mutatedTools.map((t) => `~${t}`),
+              ...r.addedTools.map((t) => `+${t}`),
+              ...r.removedTools.map((t) => `-${t}`),
+            ].join(", ");
+            lockBadge = `RUG-PULL DRIFT [${delta}]`;
+          } else if (r.integrityStatus === "POISONING_DETECTED") {
+            lockBadge = `POISONING SUSPECT [${r.poisoningFindings.map((f) => f.toolName).join(", ")}]`;
+          } else if (r.integrityStatus === "HANDSHAKE_FAILED") {
+            lockBadge = "unreachable";
+          }
+          console.log(`  ${r.ok ? "ok     " : "FAILED "} ${r.wrapper.padEnd(28)} ${sec}s  ${lockBadge}`);
         }
         for (const d of rep.drift) console.log(`  DRIFT ${d}`);
         if (!rest[0]) console.log(rep.ok ? "all good" : `${rep.problems} problem(s)`);

@@ -1,6 +1,6 @@
 import { Action, ActionPanel, Detail, Icon, Toast, showToast } from "@raycast/api";
 import { useCallback, useEffect, useState } from "react";
-import { DoctorReport, doctorAsync, upgradeAllAsync } from "./core/engine";
+import { DoctorReport, doctorAsync, lockServerToolsAsync, upgradeAllAsync } from "./core/engine";
 import { getExtensionEnginePaths } from "./prefs";
 
 export default function Command() {
@@ -25,6 +25,26 @@ export default function Command() {
     void runCheck();
   }, [runCheck]);
 
+  async function handleLockAll() {
+    setLoading(true);
+    const toast = await showToast({ style: Toast.Style.Animated, title: "Pinning tool schemas into tools.lock.json..." });
+    try {
+      const paths = getExtensionEnginePaths();
+      const res = await lockServerToolsAsync(undefined, undefined, paths);
+      toast.style = res.blockedByPoisoning.length === 0 ? Toast.Style.Success : Toast.Style.Failure;
+      toast.title =
+        res.blockedByPoisoning.length === 0
+          ? `Pinned ${res.lockedCount} server(s) in tools.lock.json`
+          : `Blocked ${res.blockedByPoisoning.length} suspect server(s)`;
+      await runCheck();
+    } catch (e) {
+      toast.style = Toast.Style.Failure;
+      toast.title = "Lockfile update failed";
+      toast.message = e instanceof Error ? e.message : String(e);
+      setLoading(false);
+    }
+  }
+
   async function handleUpgrade() {
     setLoading(true);
     const toast = await showToast({ style: Toast.Style.Animated, title: "Upgrading managed MCP servers..." });
@@ -42,22 +62,40 @@ export default function Command() {
     }
   }
 
-  const lines: string[] = ["# MCP Box Parallel Doctor & Drift Audit"];
+  const lines: string[] = ["# MCP Box Parallel Doctor, Tool Lockfile & Drift Audit"];
   if (error) {
     lines.push(`\n> **Error:** ${error}`);
   } else if (!report) {
-    lines.push("\nRunning parallel JSON-RPC `initialize` handshakes against all managed wrappers...");
+    lines.push("\nRunning parallel JSON-RPC `initialize` + `tools/list` integrity checks against all managed wrappers...");
   } else {
+    const unpinnedCount = report.results.filter((r) => r.integrityStatus === "UNPINNED").length;
     lines.push(
       report.ok
-        ? `\n**All ${report.results.length} checked wrappers passed handshake with zero config drift.**`
-        : `\n**${report.problems} issue(s) detected across wrappers or client configs.**`,
+        ? `\n**All ${report.results.length} wrappers passed handshake & tool-poisoning checks with zero config drift.**` +
+            (unpinnedCount > 0 ? ` _(${unpinnedCount} unpinned: press \`Cmd+L\` to lock baseline schemas)_` : "")
+        : `\n**${report.problems} security, handshake, or drift issue(s) detected.**`,
     );
-    lines.push("\n| Wrapper | Status | Latency |");
-    lines.push("|---|---|---|");
+    lines.push("\n| Wrapper | Handshake | Tool Surface & Lockfile | Latency |");
+    lines.push("|---|---|---|---|");
     for (const r of report.results) {
-      lines.push(`| \`${r.wrapper}\` | ${r.ok ? "OK" : `**${r.status}**`} | \`${r.latencyMs} ms\` |`);
+      let integrityCell = `Unpinned (${r.toolCount} tools)`;
+      if (r.integrityStatus === "LOCKED_OK") {
+        integrityCell = `Locked ✓ (${r.toolCount} tools)`;
+      } else if (r.integrityStatus === "RUG_PULL_DRIFT") {
+        const delta = [
+          ...r.mutatedTools.map((t) => `~${t}`),
+          ...r.addedTools.map((t) => `+${t}`),
+          ...r.removedTools.map((t) => `-${t}`),
+        ].join(", ");
+        integrityCell = `**RUG-PULL DRIFT (${delta})**`;
+      } else if (r.integrityStatus === "POISONING_DETECTED") {
+        integrityCell = `**POISONING SUSPECT (${r.poisoningFindings.map((f) => f.toolName).join(", ")})**`;
+      } else if (r.integrityStatus === "HANDSHAKE_FAILED") {
+        integrityCell = `Unreachable`;
+      }
+      lines.push(`| \`${r.wrapper}\` | ${r.ok ? "OK" : `**${r.status}**`} | ${integrityCell} | \`${r.latencyMs} ms\` |`);
     }
+
     lines.push("\n## Drift Audit (`npx` / `uvx` / `~/Documents`)");
     if (report.drift.length === 0) {
       lines.push("No cold `npx`/`uvx` commands or TCC-restricted `~/Documents` paths detected.");
@@ -74,7 +112,13 @@ export default function Command() {
       markdown={lines.join("\n")}
       actions={
         <ActionPanel>
-          <Action title="Re-run Parallel Doctor" icon={Icon.Heartbeat} onAction={() => void runCheck()} />
+          <Action title="Re-run Parallel Doctor & Verify Lockfile" icon={Icon.Heartbeat} onAction={() => void runCheck()} />
+          <Action
+            title="Lock / Approve All Healthy Tool Schemas"
+            icon={Icon.Lock}
+            shortcut={{ modifiers: ["cmd"], key: "l" }}
+            onAction={() => void handleLockAll()}
+          />
           <Action
             title="Upgrade All MCP Packages"
             icon={Icon.ArrowUpCircle}
