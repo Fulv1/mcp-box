@@ -3,7 +3,7 @@
   "name": "mcp-box",
   "title": "MCP Box",
   "description": "Install local MCP servers once outside TCC-restricted folders, verify JSON-RPC handshakes, and synchronize client configs.",
-  "icon": "extension-icon.png",
+  "icon": "mcp-plug-icon.png",
   "author": "Fulv1",
   "categories": [
     "Developer Tools",
