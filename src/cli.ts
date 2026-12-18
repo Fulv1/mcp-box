@@ -18,20 +18,23 @@ import {
   resolveEnginePaths,
   rewrapNpmServers,
   saveManifest,
+  setServerSandboxSync,
   toggleClientSync,
   upgradeAllAsync,
 } from "./core/engine.js";
 
-export const MCP_BOX_VERSION = "2.2.0";
+export const MCP_BOX_VERSION = "2.3.0";
 
 const HELP_TEXT = `mcp-box ${MCP_BOX_VERSION} - Local MCP package manager, parallel health doctor & client configurator
 
 Commands:
-  mcp-box list [--json]                  List managed MCP servers, tool-lock status & active clients
+  mcp-box list [--json]                  List managed MCP servers, tool-lock, sandbox & active clients
   mcp-box add <name> [options] [--json]  Install npm/uv MCP server, pin tool schemas & sync clients
   mcp-box paste [--file <p>] [--to ...]  Import npx/uvx server(s) from a pasted README JSON/JSONC snippet
   mcp-box export-raycast [--out <path>]  Generate zero-secret bundle for Raycast 'Import MCP Servers'
   mcp-box lock [name] [--allow-warnings] Pin SHA-256 tool schemas into tools.lock.json (anti-rug-pull)
+  mcp-box sandbox <enable|disable> <srv> [--no-network] [--deny-path <p>]
+                                         Wrap server in zero-Docker OS sandbox (blocks ~/.ssh, ~/.aws...)
   mcp-box ps [--duplicates] [--json]     Inspect live MCP processes, exact logical target, RAM & duplicates
   mcp-box kill <name|--pid N|--duplicates> [--force]
                                          Terminate running MCP server process(es) or duplicate instances
@@ -53,6 +56,8 @@ Options for 'mcp-box add <name>':
   --secret <VAR|DST=SRC>                 Secret injected in RAM via 'kc exec' (repeatable)
   --arg <val>                            Extra CLI argument passed to the server (repeatable)
   --env <KEY=VAL>                        Non-secret environment variable (repeatable)
+  --sandbox                              Enable zero-Docker native OS sandbox (blocks ~/.ssh, ~/.aws...)
+  --no-network                           With --sandbox: block outbound/inbound IP sockets (offline tools)
   --to <clients>                         Comma-separated client IDs (or 'none')
   --no-prompt                            Skip interactive 'kc set' prompt if a secret is missing
 `;
@@ -82,6 +87,8 @@ function parseAddFlags(rest: string[]) {
   const envPairs: string[] = [];
   let targetClientIds: string[] | undefined;
   let noPrompt = false;
+  let sandboxEnabled = false;
+  let noNetwork = false;
 
   for (let i = 1; i < rest.length; i++) {
     const a = rest[i]!;
@@ -113,6 +120,11 @@ function parseAddFlags(rest: string[]) {
       targetClientIds = raw === "none" ? [] : raw.split(",").map((s) => s.trim()).filter(Boolean);
     } else if (a === "--no-prompt") {
       noPrompt = true;
+    } else if (a === "--sandbox") {
+      sandboxEnabled = true;
+    } else if (a === "--no-network") {
+      sandboxEnabled = true;
+      noNetwork = true;
     } else {
       throw new Error(`Unknown option: ${a}`);
     }
@@ -120,7 +132,8 @@ function parseAddFlags(rest: string[]) {
   if (!runtime || !pkg) {
     throw new Error("Specify either --npm <package> or --uv <package>.");
   }
-  return { name, runtime, pkg, uvWith, binName, wrapper, secrets, extraArgs, envPairs, targetClientIds, noPrompt };
+  const sandbox = sandboxEnabled ? { enabled: true, ...(noNetwork ? { noNetwork: true } : {}) } : undefined;
+  return { name, runtime, pkg, uvWith, binName, wrapper, secrets, extraArgs, envPairs, targetClientIds, noPrompt, sandbox };
 }
 
 export async function runCli(argv = process.argv.slice(2)): Promise<number> {
@@ -236,6 +249,38 @@ export async function runCli(argv = process.argv.slice(2)): Promise<number> {
         console.log(
           `${String(p.pid).padStart(7)}  ${p.logicalName.slice(0, 24).padEnd(24)} ${tgtCol.padEnd(32)} ${hostCol.padEnd(20)} ${(p.rssMb.toFixed(1) + " MB").padStart(8)}  ${dupBadge}`,
         );
+      }
+      return 0;
+    }
+
+    if (cmd === "sandbox") {
+      const sub = rest[0];
+      const srv = rest[1];
+      if (!sub || !srv || (sub !== "enable" && sub !== "disable")) {
+        throw new Error("Usage: mcp-box sandbox <enable|disable> <serverName> [--no-network] [--deny-path <path>]");
+      }
+      const noNetwork = rest.includes("--no-network");
+      const denyPaths: string[] = [];
+      for (let i = 2; i < rest.length; i++) {
+        if (rest[i] === "--deny-path" && rest[i + 1]) {
+          denyPaths.push(rest[++i]!);
+        }
+      }
+      const res = setServerSandboxSync(
+        srv,
+        { enabled: sub === "enable", noNetwork, denyPaths },
+        paths,
+      );
+      if (asJson) {
+        console.log(JSON.stringify({ ok: true, ...res }));
+      } else if (res.sandbox?.enabled) {
+        console.log(
+          `  sandbox ENABLED for ${res.wrapper} via ${res.backend}` +
+            (res.sandbox.noNetwork ? " [offline: IP network blocked]" : "") +
+            (res.profilePath ? ` -> ${res.profilePath}` : ""),
+        );
+      } else {
+        console.log(`  sandbox DISABLED for ${res.wrapper}`);
       }
       return 0;
     }

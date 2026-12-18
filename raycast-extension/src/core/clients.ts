@@ -126,14 +126,27 @@ export function loadClientTargets(settingsPath: string): {
 }
 
 export function isMacAppRunning(processName?: string): boolean {
-  if (!processName || os.platform() !== "darwin") return false;
+  if (!processName) return false;
   if (process.env.MCP_BOX_SKIP_PROCESS_GUARD === "1") return false;
-  try {
-    execFileSync("/usr/bin/pgrep", ["-x", processName], { stdio: "ignore" });
-    return true;
-  } catch {
-    return false;
+  const plat = os.platform();
+  if (plat === "darwin") {
+    try {
+      execFileSync("/usr/bin/pgrep", ["-x", processName], { stdio: "ignore" });
+      return true;
+    } catch {
+      return false;
+    }
   }
+  if (plat === "win32") {
+    try {
+      const exeName = processName.toLowerCase().endsWith(".exe") ? processName : `${processName}.exe`;
+      const out = execFileSync("tasklist.exe", ["/FI", `IMAGENAME eq ${exeName}`, "/NH"], { encoding: "utf8" });
+      return out.toLowerCase().includes(exeName.toLowerCase());
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 export function readServersFromTarget(target: McpClientTarget): Record<string, Record<string, unknown>> {

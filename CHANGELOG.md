@@ -8,6 +8,12 @@ All notable changes to this project are documented here. The format follows [Kee
 - Homebrew tap formula (`brew install Fulv1/tap/mcp-box`).
 - Raycast Store submission (`raycast/extensions`).
 
+## [2.3.0] - 2026-12-18
+
+### Added
+- **Zero-Docker Native OS Sandboxing (`mcp-box sandbox enable|disable` + `--sandbox` + `--no-network` + Raycast `Cmd+S` / `Cmd+Shift+S`)**: enforces symlink-resolved macOS XNU Seatbelt (`sandbox-exec`) and Linux `bwrap` profiles (`0 MB` extra RAM) blocking `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.config/gcloud`, `~/Library/Keychains`, `.npmrc`, and `.netrc`, with optional outbound IP lock (`--no-network`) for offline document tools.
+- **Windows 11 + Raycast for Windows Support**: enabled `["macOS", "Windows"]` in Raycast extension manifest, Windows `tasklist` process guard, and PowerShell CIM / `taskkill` support in `mcp-box ps` & `mcp-box kill`.
+
 ## [2.2.0] - 2026-12-18
 
 ### Added

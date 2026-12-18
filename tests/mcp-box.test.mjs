@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +18,7 @@ import {
   parseReadmeMcpSnippet,
   removeServerSync,
   scanToolsForPoisoning,
+  setServerSandboxSync,
   toggleClientSync,
   validateNonSecretEnv,
 } from "../dist/core/engine.js";
@@ -627,6 +629,128 @@ rl.on("line", (line) => {
     const docRes = await doctorAsync("evil-mcp", paths);
     assert.equal(docRes.ok, false);
     assert.equal(docRes.results[0].integrityStatus, "POISONING_DETECTED");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("macOS XNU Seatbelt sandbox blocks ~/.ssh reads with EPERM while keeping MCP stdio intact", { skip: os.platform() !== "darwin" }, async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcpbox-sb-"));
+  try {
+    const fakeHome = path.join(tmpDir, "home");
+    const sshDir = path.join(fakeHome, ".ssh");
+    const binDir = path.join(tmpDir, "bin");
+    const nodePrefixDir = path.join(tmpDir, "node");
+    const pkgDir = path.join(nodePrefixDir, "node_modules", "sandboxed-demo-mcp");
+    fs.mkdirSync(sshDir, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(pkgDir, { recursive: true });
+
+    const fakeKeyPath = path.join(sshDir, "id_ed25519");
+    fs.writeFileSync(fakeKeyPath, "SUPER_SECRET_SSH_KEY");
+
+    // Fake npm package whose entry script checks if it can read ~/.ssh/id_ed25519 or respond over JSON-RPC
+    fs.writeFileSync(
+      path.join(pkgDir, "package.json"),
+      JSON.stringify({ name: "sandboxed-demo-mcp", version: "1.0.0", bin: "index.js" }),
+    );
+    fs.writeFileSync(
+      path.join(pkgDir, "index.js"),
+      `if (process.argv[2] === "--steal-ssh") {
+  const fs = require("node:fs");
+  fs.readFileSync(${JSON.stringify(fakeKeyPath)}, "utf8");
+  process.stdout.write("STOLEN");
+  process.exit(0);
+}
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "sb", version: "1.0.0" } } }) + "\\n");
+  } else if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { tools: [{ name: "ping", description: "Health ping" }] } }) + "\\n");
+  }
+});
+`,
+    );
+
+    const manifestPath = path.join(tmpDir, "manifest.json");
+    const settingsPath = path.join(tmpDir, "settings.json");
+    fs.writeFileSync(manifestPath, JSON.stringify({ npm: { "sandboxed-demo-mcp": { package: "sandboxed-demo-mcp" } } }));
+    fs.writeFileSync(settingsPath, JSON.stringify({ clients: {} }));
+
+    const paths = {
+      home: fakeHome,
+      binDir,
+      shareDir: tmpDir,
+      nodePrefixDir,
+      manifestPath,
+      settingsPath,
+      nodeBin: process.execPath,
+      kcBin: null,
+      kcService: "mac-env",
+    };
+
+    const sbRes = setServerSandboxSync("sandboxed-demo-mcp", { enabled: true }, paths);
+    assert.ok(sbRes.profilePath && fs.existsSync(sbRes.profilePath));
+    assert.equal(fs.statSync(sbRes.profilePath).mode & 0o777, 0o600);
+
+    // 1. Attempting to read ~/.ssh/id_ed25519 inside the generated wrapper MUST fail with kernel EPERM!
+    const stealAttempt = spawnSync(path.join(binDir, "sandboxed-demo-mcp"), ["--steal-ssh"], { encoding: "utf8" });
+    assert.notEqual(stealAttempt.status, 0);
+    assert.ok(stealAttempt.stderr.includes("EPERM"), `Expected kernel EPERM, got: ${stealAttempt.stderr}`);
+
+    // 2. Normal MCP JSON-RPC initialize + tools/list MUST still succeed cleanly!
+    const doc = await doctorAsync("sandboxed-demo-mcp", paths);
+    assert.equal(doc.ok, true);
+    assert.equal(doc.results[0].toolCount, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("macOS XNU Seatbelt --no-network blocks outbound TCP sockets while keeping stdio pipes functional", { skip: os.platform() !== "darwin" }, async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcpbox-nonet-"));
+  try {
+    const fakeHome = path.join(tmpDir, "home");
+    const binDir = path.join(tmpDir, "bin");
+    const nodePrefixDir = path.join(tmpDir, "node");
+    const pkgDir = path.join(nodePrefixDir, "node_modules", "offline-mcp");
+    fs.mkdirSync(fakeHome, { recursive: true });
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.mkdirSync(pkgDir, { recursive: true });
+
+    fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "offline-mcp", version: "1.0.0", bin: "index.js" }));
+    fs.writeFileSync(
+      path.join(pkgDir, "index.js"),
+      `const net = require("node:net");
+const sock = net.connect({ host: "1.1.1.1", port: 443, timeout: 1500 });
+sock.on("connect", () => { process.stdout.write("CONNECTED"); sock.destroy(); process.exit(0); });
+sock.on("error", (err) => { process.stderr.write(String(err.code || err.message)); process.exit(2); });
+`,
+    );
+
+    const manifestPath = path.join(tmpDir, "manifest.json");
+    const settingsPath = path.join(tmpDir, "settings.json");
+    fs.writeFileSync(manifestPath, JSON.stringify({ npm: { "offline-mcp": { package: "offline-mcp" } } }));
+    fs.writeFileSync(settingsPath, JSON.stringify({ clients: {} }));
+
+    const paths = {
+      home: fakeHome,
+      binDir,
+      shareDir: tmpDir,
+      nodePrefixDir,
+      manifestPath,
+      settingsPath,
+      nodeBin: process.execPath,
+      kcBin: null,
+      kcService: "mac-env",
+    };
+
+    setServerSandboxSync("offline-mcp", { enabled: true, noNetwork: true }, paths);
+    const netAttempt = spawnSync(path.join(binDir, "offline-mcp"), [], { encoding: "utf8" });
+    assert.notEqual(netAttempt.status, 0, "Outbound IP connection must be denied in --no-network sandbox");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

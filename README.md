@@ -4,9 +4,9 @@
 
 <br>
 
-<a href="CHANGELOG.md"><img src="docs/assets/badges/version.svg" alt="version 2.2.0"></a>
+<a href="CHANGELOG.md"><img src="docs/assets/badges/version.svg" alt="version 2.3.0"></a>
 <a href="#quick-start"><img src="docs/assets/badges/status.svg" alt="status: stable"></a>
-<a href="#tests"><img src="docs/assets/badges/tests.svg" alt="tests: 17/17 passing"></a>
+<a href="#tests"><img src="docs/assets/badges/tests.svg" alt="tests: 19/19 passing"></a>
 <a href="LICENSE"><img src="docs/assets/badges/license.svg" alt="license: MIT"></a>
 
 ### Stop running `npx -y` on every boot and hitting macOS TCC `Operation not permitted` errors.
@@ -88,10 +88,14 @@ mcp-box list
 mcp-box lock
 mcp-box doctor
 
-# 6. Automatically adopt legacy `npx -y` entries found in client configs
+# 6. Wrap any MCP server in a zero-Docker OS kernel sandbox (blocks ~/.ssh, ~/.aws, Keychains, + optional offline IP lock)
+mcp-box sandbox enable markitdown-mcp --no-network
+mcp-box sandbox enable whois-mcp
+
+# 7. Automatically adopt legacy `npx -y` entries found in client configs
 mcp-box audit && mcp-box adopt
 
-# 7. Upgrade all managed npm & uv packages on your own schedule
+# 8. Upgrade all managed npm & uv packages on your own schedule
 mcp-box upgrade
 ```
 
@@ -154,8 +158,9 @@ When an MCP server requires an API token (`mcp-box add shodan --npm @burtthecode
 - [x] **1-Click Raycast Bundle Export (`v2.1`)**: generate a zero-secret `mcpServers` bundle ready for Raycast's native `Import MCP Servers` command.
 - [x] **Live Process, Logical Target & Duplicate Monitor (`v2.1` / `v2.2`)**: resolve generic workers (`mcp-remote`, multi-tenant binaries) to their exact configured MCP server and host session, with split-pane duplicate breakdown and one-keystroke cleanup.
 - [x] **Tool-Poisoning & Rug-Pull Lockfile (`v2.2`)**: scan `tools/list` metadata for hidden Unicode / covert prompt-injection directives and pin canonical SHA-256 schemas in `tools.lock.json` so `mcp-box doctor` catches post-upgrade tool mutations.
-- [ ] **Zero-Docker Native OS Sandboxing (`v2.3`)**: optional `--sandbox` wrapper flag generating a minimal macOS `sandbox-exec` profile that blocks third-party MCP servers from reading `~/.ssh`, `~/.aws`, or `~/.gnupg`.
-- [ ] **Virtual Profiles (`v2.3`)**: group servers into named profiles (`work`, `lab`, `minimal`) to switch active toolsets in one command.
+- [x] **Zero-Docker Native OS Sandboxing (`v2.3`)**: symlink-resolved macOS XNU Seatbelt (`sandbox-exec`) and Linux Bubblewrap (`bwrap`) profiles (`0 MB` extra RAM) blocking `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, and Keychains, plus optional `--no-network` IP socket lock for offline tools.
+- [x] **Cross-Platform macOS & Windows 11 + Raycast Windows (`v2.3`)**: dual-platform Raycast manifest (`macOS` + `Windows`), `%APPDATA%` client discovery, and CIM/`taskkill` process management on Windows 11.
+- [ ] **Virtual Profiles (`v2.4`)**: group servers into named profiles (`work`, `lab`, `minimal`) to switch active toolsets in one command.
 - [ ] **Homebrew Tap & Raycast Store Publication**: `brew install Fulv1/tap/mcp-box` and official `raycast/extensions` release.
 
 ## Tests
@@ -164,7 +169,7 @@ When an MCP server requires an API token (`mcp-box add shodan --npm @burtthecode
 npm test
 ```
 
-Seventeen unit and integration tests cover surgical TOML round-trips, multi-line arrays, JSON / VS Code / TOML client syncing, README JSONC snippet parsing, Raycast bundle export, logical MCP target disambiguation, Day-1 tool-poisoning detection, cryptographic `tools.lock.json` Rug-Pull detection, drift auditing, and parallel JSON-RPC probing.
+Nineteen unit and integration tests cover surgical TOML round-trips, multi-line arrays, JSON / VS Code / TOML client syncing, README JSONC snippet parsing, Raycast bundle export, logical MCP target disambiguation, Day-1 tool-poisoning detection, cryptographic `tools.lock.json` Rug-Pull detection, live XNU Seatbelt `EPERM` credential-read & `--no-network` enforcement, drift auditing, and parallel JSON-RPC probing.
 
 ---
 

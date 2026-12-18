@@ -283,10 +283,13 @@ export function inspectLiveServerToolsAsync(
     const collectedTools: RawMcpTool[] = [];
     let reqId = 2;
 
+    let postInitTimer: ReturnType<typeof setTimeout> | undefined;
+
     const finish = (initializeOk: boolean) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (postInitTimer) clearTimeout(postInitTimer);
       try {
         child.kill();
       } catch {
@@ -323,6 +326,7 @@ export function inspectLiveServerToolsAsync(
             return;
           }
           initDone = true;
+          postInitTimer = setTimeout(() => finish(true), 2500);
           try {
             child.stdin.write(
               '{"jsonrpc":"2.0","method":"notifications/initialized"}\n' +

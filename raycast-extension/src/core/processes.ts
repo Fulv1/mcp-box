@@ -117,7 +117,44 @@ export function buildConfiguredServerIndex(targets: Record<string, McpClientTarg
 }
 
 function execPsAsync(): Promise<string> {
-  if (os.platform() === "win32") return Promise.resolve("");
+  if (os.platform() === "win32") {
+    return new Promise((resolve) => {
+      execFile(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,WorkingSetSize,Name,ExecutablePath,CommandLine | ConvertTo-Json -Compress",
+        ],
+        { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 },
+        (_err, stdout) => {
+          if (!stdout || !stdout.trim()) {
+            resolve("");
+            return;
+          }
+          try {
+            const raw = JSON.parse(stdout.trim());
+            const arr = Array.isArray(raw) ? raw : [raw];
+            const lines: string[] = [];
+            for (const p of arr) {
+              if (!p || typeof p !== "object") continue;
+              const pid = Number(p.ProcessId || 0);
+              const ppid = Number(p.ParentProcessId || 0);
+              const rssKb = Math.round(Number(p.WorkingSetSize || 0) / 1024);
+              const cmd = String(p.CommandLine || p.ExecutablePath || p.Name || "").replace(/\r?\n/g, " ").trim();
+              if (pid > 0 && cmd) {
+                lines.push(`${pid} ${ppid} ${rssKb} 0.0 - ${cmd}`);
+              }
+            }
+            resolve(lines.join("\n"));
+          } catch {
+            resolve("");
+          }
+        },
+      );
+    });
+  }
   return new Promise((resolve) => {
     execFile(
       "/bin/ps",
@@ -273,6 +310,15 @@ function resolveLineageContext(
     const appMatch = row.command.match(/\/Applications\/([^/]+)\.app\/Contents\/MacOS\/([^/\s]+)/);
     if (appMatch?.[1] && !row.command.includes("Helper")) {
       hostApp = appMatch[1];
+      if (!hostSessionPid) hostSessionPid = row.pid;
+      break;
+    }
+    const winExeMatch = row.command.match(/([A-Za-z0-9_.-]+)\.exe\b/i);
+    if (
+      winExeMatch?.[1] &&
+      !["node", "python", "python3", "cmd", "conhost", "powershell", "pwsh", "uv"].includes(winExeMatch[1].toLowerCase())
+    ) {
+      hostApp = winExeMatch[1];
       if (!hostSessionPid) hostSessionPid = row.pid;
       break;
     }
@@ -511,7 +557,14 @@ export async function killMcpProcessesAsync(
   const killed: Array<{ pid: number; logicalName: string; hostApp: string; rssMb: number }> = [];
   for (const t of targets) {
     try {
-      process.kill(t.pid, sig);
+      if (os.platform() === "win32") {
+        await new Promise<void>((resolve) => {
+          const tkArgs = opts.force ? ["/PID", String(t.pid), "/T", "/F"] : ["/PID", String(t.pid), "/T"];
+          execFile("taskkill.exe", tkArgs, () => resolve());
+        });
+      } else {
+        process.kill(t.pid, sig);
+      }
       killed.push({ pid: t.pid, logicalName: t.logicalName, hostApp: t.hostApp, rssMb: t.rssMb });
     } catch {
       // already exited

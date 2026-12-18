@@ -23,6 +23,7 @@ import {
   listManagedServersAsync,
   lockServerToolsAsync,
   removeServerSync,
+  setServerSandboxSync,
   toggleClientSync,
   upgradeAllAsync,
 } from "./core/engine";
@@ -155,6 +156,29 @@ export default function Command() {
     }
   }
 
+  async function handleToggleSandbox(s: ManagedServerInfo, noNetwork = false) {
+    const nextEnabled = noNetwork ? true : !s.sandbox?.enabled;
+    const nextNoNet = noNetwork ? !s.sandbox?.noNetwork : Boolean(s.sandbox?.noNetwork);
+    try {
+      const paths = getExtensionEnginePaths();
+      const res = setServerSandboxSync(s.wrapper, { enabled: nextEnabled, noNetwork: nextNoNet }, paths);
+      await showToast({
+        style: Toast.Style.Success,
+        title: res.sandbox?.enabled
+          ? `Sandbox enabled for ${s.wrapper}${res.sandbox.noNetwork ? " (Offline)" : ""}`
+          : `Sandbox disabled for ${s.wrapper}`,
+        message: res.backend,
+      });
+      await reload();
+    } catch (e) {
+      await showToast({
+        style: Toast.Style.Failure,
+        title: "Sandbox update failed",
+        message: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }
+
   async function handleToggleClient(s: ManagedServerInfo, cid: string, label: string) {
     const next = !s.clients[cid]?.enabled;
     try {
@@ -275,6 +299,17 @@ export default function Command() {
             subtitle={s.kind}
             keywords={[s.wrapper, s.package || "", s.source || "", ...s.secrets.map((sec) => sec.sourceKey)]}
             accessories={[
+              ...(s.sandbox?.enabled
+                ? [
+                    {
+                      icon: Icon.Shield,
+                      tag: {
+                        value: s.sandbox.noNetwork ? "sandbox · offline" : "sandbox",
+                        color: Color.Purple,
+                      },
+                    },
+                  ]
+                : []),
               ...(s.toolLock
                 ? [{ icon: Icon.Lock, tag: { value: `${s.toolLock.toolCount} tools`, color: Color.Green } }]
                 : []),
@@ -299,6 +334,14 @@ export default function Command() {
                         s.toolLock
                           ? `Locked (${s.toolLock.toolCount} tools · ${s.toolLock.aggregateSha8})`
                           : "Unpinned (press Cmd+L to lock)"
+                      }
+                    />
+                    <List.Item.Detail.Metadata.Label
+                      title="OS Sandbox (Zero-Docker)"
+                      text={
+                        s.sandbox?.enabled
+                          ? `Enabled${s.sandbox.noNetwork ? " + Offline IP Lock" : ""} (blocks ~/.ssh, ~/.aws...)`
+                          : "Disabled (press Cmd+S to enable)"
                       }
                     />
                     <List.Item.Detail.Metadata.Separator />
@@ -338,6 +381,18 @@ export default function Command() {
                     icon={Icon.Lock}
                     shortcut={{ modifiers: ["cmd"], key: "l" }}
                     onAction={() => void handleLockOne(s)}
+                  />
+                  <Action
+                    title={s.sandbox?.enabled ? "Disable Native OS Sandbox" : "Enable Native OS Sandbox (Blocks ~/.ssh, ~/.aws)"}
+                    icon={Icon.Shield}
+                    shortcut={{ modifiers: ["cmd"], key: "s" }}
+                    onAction={() => void handleToggleSandbox(s, false)}
+                  />
+                  <Action
+                    title={s.sandbox?.noNetwork ? "Allow Network Inside Sandbox" : "Sandbox + Block Outbound Network (Offline Tool)"}
+                    icon={Icon.WifiDisabled}
+                    shortcut={{ modifiers: ["cmd", "shift"], key: "s" }}
+                    onAction={() => void handleToggleSandbox(s, true)}
                   />
                   {clientEntries.map(([cid, st], idx) => {
                     const keyEq = SHORTCUT_KEYS[idx];

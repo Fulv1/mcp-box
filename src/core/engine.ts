@@ -35,14 +35,23 @@ import {
   inspectRunningMcpProcessesAsync,
   killMcpProcessesAsync,
 } from "./processes.js";
+import {
+  SandboxSpec,
+  buildDarwinSeatbeltProfile,
+  describeSandboxBackend,
+  removeSandboxProfileIfPresent,
+  sandboxProfilePath,
+  wrapPosixCommandWithSandbox,
+} from "./sandbox.js";
 
-export { parseReadmeMcpSnippet, scanToolsForPoisoning };
+export { parseReadmeMcpSnippet, scanToolsForPoisoning, buildDarwinSeatbeltProfile, describeSandboxBackend };
 export type {
   ParsedReadmeServer,
   McpProcessInfo,
   McpProcessSibling,
   ProcessReport,
   PoisoningFinding,
+  SandboxSpec,
   ServerIntegrityResult,
   ToolIntegrityStatus,
 };
@@ -60,6 +69,7 @@ export interface ManifestServerSpec {
   secrets?: string[];
   args?: string[];
   env?: Record<string, string>;
+  sandbox?: SandboxSpec;
   skip?: boolean;
   note?: string;
 }
@@ -111,6 +121,7 @@ export interface ManagedServerInfo {
     toolCount: number;
     aggregateSha8: string;
   } | null;
+  sandbox: SandboxSpec | null;
 }
 
 export interface DoctorEntryResult {
@@ -373,17 +384,99 @@ function resolveNpmBinaryPath(nodePrefixDir: string, pkg: string, binOverride?: 
   return path.resolve(nodePrefixDir, "node_modules", pkg, rel);
 }
 
-export function writeWrapperBinary(wrapper: string, targetScriptPath: string, paths = resolveEnginePaths()): void {
+export function writeWrapperBinary(
+  wrapper: string,
+  targetScriptPath: string,
+  paths = resolveEnginePaths(),
+  sandbox?: SandboxSpec,
+): void {
   fs.mkdirSync(paths.binDir, { recursive: true });
   if (os.platform() === "win32") {
     const p = path.join(paths.binDir, `${wrapper}.cmd`);
-    fs.writeFileSync(p, `@echo off\r\nset NODE_USE_SYSTEM_CA=1\r\n"${paths.nodeBin}" "${targetScriptPath}" %*\r\n`, "utf8");
+    const scrub = sandbox?.enabled
+      ? 'set "AWS_SECRET_ACCESS_KEY="\r\nset "AWS_SESSION_TOKEN="\r\nset "SSH_AUTH_SOCK="\r\nset "GITHUB_TOKEN="\r\n'
+      : "";
+    fs.writeFileSync(
+      p,
+      `@echo off\r\nset NODE_USE_SYSTEM_CA=1\r\n${scrub}"${paths.nodeBin}" "${targetScriptPath}" %*\r\n`,
+      "utf8",
+    );
     return;
   }
   const p = path.join(paths.binDir, wrapper);
-  const body = `#!/bin/sh\nexport NODE_USE_SYSTEM_CA=1\nexec "${paths.nodeBin}" "${targetScriptPath}" "$@"\n`;
+  if (!sandbox?.enabled) {
+    removeSandboxProfileIfPresent(paths.manifestPath, wrapper);
+  }
+  const execLine = wrapPosixCommandWithSandbox(
+    `exec "${paths.nodeBin}" "${targetScriptPath}" "$@"`,
+    paths.manifestPath,
+    wrapper,
+    sandbox,
+    os.platform(),
+    paths.home,
+  );
+  const body = `#!/bin/sh\nexport NODE_USE_SYSTEM_CA=1\n${execLine}\n`;
   writeFileAtomic0600(p, body);
   fs.chmodSync(p, 0o755);
+}
+
+function resolveUvToolBinaryPath(pkg: string, wrapper: string, paths: EnginePaths): string | null {
+  const candidates = [
+    path.join(paths.home, ".local", "share", "uv", "tools", pkg, "bin", wrapper),
+    path.join(paths.home, ".local", "share", "uv", "tools", wrapper, "bin", wrapper),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  const wPath = path.join(paths.binDir, wrapper);
+  try {
+    if (fs.lstatSync(wPath).isSymbolicLink()) {
+      return fs.realpathSync(wPath);
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function rewrapUvSandboxWrappers(manifest: McpBoxManifest, paths = resolveEnginePaths()): void {
+  if (os.platform() === "win32") return;
+  for (const [key, spec] of Object.entries(manifest.uv || {})) {
+    const wrapper = spec.wrapper || key;
+    const pkg = spec.package || wrapper;
+    const uvBin = resolveUvToolBinaryPath(pkg, wrapper, paths);
+    if (!uvBin) continue;
+
+    const wPath = path.join(paths.binDir, wrapper);
+    if (spec.sandbox?.enabled) {
+      // Replace symlink safely without modifying target inside ~/.local/share/uv/tools
+      fs.rmSync(wPath, { force: true });
+      const execLine = wrapPosixCommandWithSandbox(
+        `exec "${uvBin}" "$@"`,
+        paths.manifestPath,
+        wrapper,
+        spec.sandbox,
+        os.platform(),
+        paths.home,
+      );
+      writeFileAtomic0600(wPath, `#!/bin/sh\n${execLine}\n`);
+      fs.chmodSync(wPath, 0o755);
+    } else {
+      removeSandboxProfileIfPresent(paths.manifestPath, wrapper);
+      try {
+        const st = fs.lstatSync(wPath);
+        if (!st.isSymbolicLink()) {
+          const txt = fs.readFileSync(wPath, "utf8");
+          if (txt.includes("sandbox-exec") || txt.includes("bwrap")) {
+            fs.rmSync(wPath, { force: true });
+            fs.symlinkSync(uvBin, wPath);
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 export function rewrapNpmServers(manifest: McpBoxManifest, paths = resolveEnginePaths()): { rewrapped: number; skipped: string[] } {
@@ -399,9 +492,10 @@ export function rewrapNpmServers(manifest: McpBoxManifest, paths = resolveEngine
       continue;
     }
     const entryJs = resolveNpmBinaryPath(paths.nodePrefixDir, pkg, spec.bin);
-    writeWrapperBinary(wrapper, entryJs, paths);
+    writeWrapperBinary(wrapper, entryJs, paths, spec.sandbox);
     rewrapped += 1;
   }
+  rewrapUvSandboxWrappers(manifest, paths);
   return { rewrapped, skipped };
 }
 
@@ -807,6 +901,7 @@ export async function listManagedServersAsync(paths = resolveEnginePaths()): Pro
             aggregateSha8: locked.aggregateSha256.slice(0, 8),
           }
         : null,
+      sandbox: item.spec.sandbox?.enabled ? item.spec.sandbox : null,
     };
   });
 
@@ -848,6 +943,7 @@ export async function addServerAsync(
     extraArgs?: string[];
     envPairs?: string[];
     targetClientIds?: string[];
+    sandbox?: SandboxSpec;
   },
   paths = resolveEnginePaths(),
 ): Promise<{
@@ -891,6 +987,7 @@ export async function addServerAsync(
     ...(secrets.length > 0 ? { secrets } : {}),
     ...(opts.extraArgs && opts.extraArgs.length > 0 ? { args: opts.extraArgs } : {}),
     ...(Object.keys(envDict).length > 0 ? { env: envDict } : {}),
+    ...(opts.sandbox?.enabled ? { sandbox: opts.sandbox } : {}),
   };
 
   if (opts.runtime === "npm") {
@@ -942,6 +1039,7 @@ export async function addServerAsync(
     manifest.uv = manifest.uv || {};
     manifest.uv[wrapper] = spec;
     saveManifest(manifest, paths);
+    rewrapUvSandboxWrappers(manifest, paths);
   }
 
   const presentSecrets = await batchCheckSecretsPresentAsync(
@@ -1258,5 +1356,44 @@ export async function lockServerToolsAsync(
     lockedCount,
     blockedByPoisoning,
     failedHandshakes,
+  };
+}
+
+export function setServerSandboxSync(
+  nameOrWrapper: string,
+  sandbox: SandboxSpec,
+  paths = resolveEnginePaths(),
+): {
+  wrapper: string;
+  sandbox: SandboxSpec | null;
+  profilePath: string | null;
+  backend: string;
+} {
+  const manifest = loadManifest(paths);
+  const found = findManagedEntry(manifest, nameOrWrapper);
+  if (!found) {
+    throw new Error(`Unknown managed MCP server: "${nameOrWrapper}"`);
+  }
+
+  if (sandbox.enabled) {
+    found.spec.sandbox = {
+      enabled: true,
+      ...(sandbox.noNetwork ? { noNetwork: true } : {}),
+      ...(sandbox.denyPaths && sandbox.denyPaths.length > 0 ? { denyPaths: sandbox.denyPaths } : {}),
+    };
+  } else {
+    delete found.spec.sandbox;
+  }
+
+  saveManifest(manifest, paths);
+  rewrapNpmServers(manifest, paths);
+
+  return {
+    wrapper: found.wrapper,
+    sandbox: found.spec.sandbox || null,
+    profilePath: found.spec.sandbox?.enabled && os.platform() === "darwin"
+      ? sandboxProfilePath(paths.manifestPath, found.wrapper)
+      : null,
+    backend: describeSandboxBackend(),
   };
 }
