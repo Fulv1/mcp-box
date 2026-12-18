@@ -2,6 +2,7 @@ import {
   Action,
   ActionPanel,
   Alert,
+  Clipboard,
   Color,
   Icon,
   Keyboard,
@@ -9,6 +10,7 @@ import {
   LocalStorage,
   Toast,
   confirmAlert,
+  showInFinder,
   showToast,
 } from "@raycast/api";
 import { useCallback, useEffect, useState } from "react";
@@ -17,12 +19,15 @@ import {
   DoctorEntryResult,
   ManagedServerInfo,
   doctorAsync,
+  exportRaycastBundleAsync,
   listManagedServersAsync,
   removeServerSync,
   toggleClientSync,
   upgradeAllAsync,
 } from "./core/engine";
+import { PasteReadmeForm } from "./paste-mcp";
 import { getExtensionEnginePaths, openKcCompanionOrDocs } from "./prefs";
+import { RunningMcpProcessesView } from "./running-mcps";
 
 const CACHE_KEY = "mcp-box-inventory-cache-v2";
 const SHORTCUT_KEYS: Keyboard.KeyEquivalent[] = ["1", "2", "3", "4", "5"];
@@ -142,6 +147,29 @@ export default function Command() {
     }
   }
 
+  async function handleExportRaycastBundle() {
+    try {
+      const paths = getExtensionEnginePaths();
+      const res = await exportRaycastBundleAsync(undefined, paths);
+      await Clipboard.copy(res.outPath);
+      await showToast({
+        style: Toast.Style.Success,
+        title: `Exported ${res.exportedCount} servers for Raycast Import`,
+        message: "Path copied! Run 'Import MCP Servers' in Raycast & select the file",
+        primaryAction: {
+          title: "Reveal Bundle in Finder",
+          onAction: () => void showInFinder(res.outPath),
+        },
+      });
+    } catch (e) {
+      await showToast({
+        style: Toast.Style.Failure,
+        title: "Export failed",
+        message: e instanceof Error ? e.message : String(e),
+      });
+    }
+  }
+
   async function handleUpgradeAll() {
     const toast = await showToast({ style: Toast.Style.Animated, title: "Upgrading npm & uv MCP packages..." });
     try {
@@ -195,7 +223,16 @@ export default function Command() {
       }
       actions={
         <ActionPanel>
-          <Action.Push title="Add Local MCP Server" icon={Icon.Plus} target={<AddMcpForm onDone={() => void reload()} />} />
+          <Action.Push
+            title="Import MCP from README JSON"
+            icon={Icon.Clipboard}
+            target={<PasteReadmeForm onDone={() => void reload()} />}
+          />
+          <Action.Push
+            title="Add Local MCP Server"
+            icon={Icon.Plus}
+            target={<AddMcpForm onDone={() => void reload()} />}
+          />
         </ActionPanel>
       }
     >
@@ -271,9 +308,21 @@ export default function Command() {
                     );
                   })}
                 </ActionPanel.Section>
-                <ActionPanel.Section title="Raycast MCP & Secrets">
+                <ActionPanel.Section title="Raycast Import, Processes & Secrets">
+                  <Action
+                    title="Export All Servers for Raycast 'Import MCP Servers'"
+                    icon={Icon.Upload}
+                    shortcut={{ modifiers: ["cmd"], key: "e" }}
+                    onAction={() => void handleExportRaycastBundle()}
+                  />
+                  <Action.Push
+                    title="Running MCP Processes & RAM (Kill / Duplicates)"
+                    icon={Icon.MemoryChip}
+                    shortcut={{ modifiers: ["cmd"], key: "p" }}
+                    target={<RunningMcpProcessesView />}
+                  />
                   <Action.CopyToClipboard
-                    title="Copy Raycast MCP Arguments JSON"
+                    title="Copy Single Raycast MCP Arguments JSON"
                     content={JSON.stringify(s.raycastSnippet.arguments)}
                     shortcut={{ modifiers: ["cmd", "shift"], key: "c" }}
                   />
@@ -286,6 +335,12 @@ export default function Command() {
                   />
                 </ActionPanel.Section>
                 <ActionPanel.Section title="Inventory Lifecycle">
+                  <Action.Push
+                    title="Import MCP from README JSON"
+                    icon={Icon.Clipboard}
+                    shortcut={{ modifiers: ["cmd", "shift"], key: "v" }}
+                    target={<PasteReadmeForm onDone={() => void reload()} />}
+                  />
                   <Action.Push
                     title="Add Local MCP Server"
                     icon={Icon.Plus}

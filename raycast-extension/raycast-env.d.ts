@@ -20,6 +20,10 @@ declare type Preferences = ExtensionPreferences
 declare namespace Preferences {
   /** Preferences accessible in the `manage-mcps` command */
   export type ManageMcps = ExtensionPreferences & {}
+  /** Preferences accessible in the `paste-mcp` command */
+  export type PasteMcp = ExtensionPreferences & {}
+  /** Preferences accessible in the `running-mcps` command */
+  export type RunningMcps = ExtensionPreferences & {}
   /** Preferences accessible in the `add-mcp` command */
   export type AddMcp = ExtensionPreferences & {}
   /** Preferences accessible in the `doctor-mcps` command */
@@ -29,6 +33,10 @@ declare namespace Preferences {
 declare namespace Arguments {
   /** Arguments passed to the `manage-mcps` command */
   export type ManageMcps = {}
+  /** Arguments passed to the `paste-mcp` command */
+  export type PasteMcp = {}
+  /** Arguments passed to the `running-mcps` command */
+  export type RunningMcps = {}
   /** Arguments passed to the `add-mcp` command */
   export type AddMcp = {}
   /** Arguments passed to the `doctor-mcps` command */

@@ -13,6 +13,16 @@ import {
   upsertServerInTarget,
   writeFileAtomic0600,
 } from "./clients";
+import { ParsedReadmeServer, parseReadmeMcpSnippet } from "./paste";
+import {
+  McpProcessInfo,
+  ProcessReport,
+  inspectRunningMcpProcessesAsync,
+  killMcpProcessesAsync,
+} from "./processes";
+
+export { parseReadmeMcpSnippet };
+export type { ParsedReadmeServer, McpProcessInfo, ProcessReport };
 
 export type ServerKind = "npm" | "uv" | "staged" | "other";
 
@@ -934,4 +944,89 @@ export function removeServerSync(
   }
 
   return { ok: true, name: srvName, wrapper, removedFrom, skipped, removedManifest };
+}
+
+/**
+ * Exports all installed managed servers as a single zero-secret `mcpServers` JSON
+ * bundle compatible with Raycast's native `Import MCP Servers` command.
+ */
+export async function exportRaycastBundleAsync(
+  customOutPath?: string,
+  paths = resolveEnginePaths(),
+): Promise<{
+  outPath: string;
+  exportedCount: number;
+  skippedMissingSecrets: Array<{ server: string; missingKeys: string[] }>;
+}> {
+  const inv = await listManagedServersAsync(paths);
+  const mcpServers: Record<string, { command: string; args: string[]; env?: Record<string, string> }> = {};
+  const skippedMissingSecrets: Array<{ server: string; missingKeys: string[] }> = [];
+
+  for (const s of inv.servers) {
+    if (!s.installed || s.skipDoctor) continue;
+    const missing = s.secrets.filter((sec) => !sec.presentInKeystore).map((sec) => sec.sourceKey);
+    if (missing.length > 0 && !inv.kcAvailable) {
+      skippedMissingSecrets.push({ server: s.name, missingKeys: [...new Set(missing)] });
+      continue;
+    }
+    const entry: { command: string; args: string[]; env?: Record<string, string> } = {
+      command: s.raycastSnippet.command,
+      args: s.raycastSnippet.arguments,
+    };
+    if (Object.keys(s.raycastSnippet.environment).length > 0) {
+      entry.env = s.raycastSnippet.environment;
+    }
+    mcpServers[s.name] = entry;
+  }
+
+  const outPath = customOutPath
+    ? expandTilde(customOutPath)
+    : path.join(path.dirname(paths.manifestPath), "raycast-mcp-servers.json");
+  writeFileAtomic0600(outPath, `${JSON.stringify({ mcpServers }, null, 2)}\n`);
+  return {
+    outPath,
+    exportedCount: Object.keys(mcpServers).length,
+    skippedMissingSecrets,
+  };
+}
+
+export async function importReadmeSnippetAsync(
+  rawSnippet: string,
+  targetClientIds?: string[],
+  paths = resolveEnginePaths(),
+): Promise<Array<Awaited<ReturnType<typeof addServerAsync>>>> {
+  const specs = parseReadmeMcpSnippet(rawSnippet);
+  const results: Array<Awaited<ReturnType<typeof addServerAsync>>> = [];
+  for (const spec of specs) {
+    const res = await addServerAsync(
+      {
+        name: spec.name,
+        runtime: spec.runtime,
+        pkg: spec.pkg,
+        uvWith: spec.uvWith,
+        secrets: spec.secrets,
+        extraArgs: spec.extraArgs,
+        envPairs: spec.envPairs,
+        targetClientIds,
+      },
+      paths,
+    );
+    results.push(res);
+  }
+  return results;
+}
+
+export async function inspectProcessesAsync(paths = resolveEnginePaths()): Promise<ProcessReport> {
+  const manifest = loadManifest(paths);
+  const wrappers = new Set(allManagedEntries(manifest).keys());
+  return inspectRunningMcpProcessesAsync(wrappers, paths.binDir);
+}
+
+export async function killProcessesAsync(
+  opts: { pid?: number; serverName?: string; duplicatesOnly?: boolean; force?: boolean },
+  paths = resolveEnginePaths(),
+) {
+  const manifest = loadManifest(paths);
+  const wrappers = new Set(allManagedEntries(manifest).keys());
+  return killMcpProcessesAsync(opts, wrappers, paths.binDir);
 }

@@ -10,12 +10,15 @@ import {
   auditClientDrift,
   buildStdioServerEntry,
   doctorAsync,
+  exportRaycastBundleAsync,
   extractWrapperFromRawEntry,
   listManagedServersAsync,
+  parseReadmeMcpSnippet,
   removeServerSync,
   toggleClientSync,
   validateNonSecretEnv,
 } from "../dist/core/engine.js";
+import { analyzeMcpProcessesFromPs } from "../dist/core/processes.js";
 
 test("TOML MCP parser and surgical writer preserve comments and unrelated tables", () => {
   const initial = `# Global preferences
@@ -349,4 +352,121 @@ process.exit(1);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("parseReadmeMcpSnippet handles fenced JSONC, npx/uvx args, and promotes secret env keys to Keychain", () => {
+  const readmeSnippet = `\`\`\`json
+  {
+    // Copied straight from a GitHub README
+    "mcpServers": {
+      "shodan": {
+        "command": "npx",
+        "args": ["-y", "@burtthecoder/mcp-shodan", "--timeout", "10"],
+        "env": {
+          "SHODAN_API_KEY": "paste-your-key-here",
+          "LOG_LEVEL": "warn",
+        },
+      },
+      "pandoc": {
+        "command": "uvx",
+        "args": ["--with", "mcp<2", "mcp-pandoc"],
+      },
+    },
+  }
+  \`\`\``;
+
+  const specs = parseReadmeMcpSnippet(readmeSnippet);
+  assert.equal(specs.length, 2);
+
+  assert.equal(specs[0].name, "shodan");
+  assert.equal(specs[0].runtime, "npm");
+  assert.equal(specs[0].pkg, "@burtthecoder/mcp-shodan");
+  assert.deepEqual(specs[0].extraArgs, ["--timeout", "10"]);
+  assert.deepEqual(specs[0].secrets, ["SHODAN_API_KEY"]);
+  assert.deepEqual(specs[0].envPairs, ["LOG_LEVEL=warn"]);
+
+  assert.equal(specs[1].name, "pandoc");
+  assert.equal(specs[1].runtime, "uv");
+  assert.equal(specs[1].pkg, "mcp-pandoc");
+  assert.deepEqual(specs[1].uvWith, ["mcp<2"]);
+
+  // Also accepts bare unwrapped `"key": { ... }` README fragments
+  const bare = parseReadmeMcpSnippet(`"whois": { "command": "npx", "args": ["-y", "@bharathvaj/whois-mcp"] },`);
+  assert.equal(bare[0].name, "whois");
+  assert.equal(bare[0].pkg, "@bharathvaj/whois-mcp");
+});
+
+test("exportRaycastBundleAsync writes a 0600 zero-secret mcpServers JSON bundle", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcpbox-exp-"));
+  try {
+    const binDir = path.join(tmpDir, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(path.join(binDir, "whois-mcp"), "#!/bin/sh\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(binDir, "shodan-mcp"), "#!/bin/sh\n", { mode: 0o755 });
+
+    const manifestPath = path.join(tmpDir, "manifest.json");
+    const settingsPath = path.join(tmpDir, "settings.json");
+    fs.writeFileSync(
+      manifestPath,
+      JSON.stringify({
+        npm: {
+          "whois-mcp": { package: "@bharathvaj/whois-mcp" },
+          "shodan-mcp": { package: "@burtthecoder/mcp-shodan", secrets: ["SHODAN_API_KEY"] },
+        },
+      }),
+    );
+    fs.writeFileSync(settingsPath, JSON.stringify({ clients: {} }));
+
+    const outPath = path.join(tmpDir, "raycast-bundle.json");
+    const paths = {
+      home: tmpDir,
+      binDir,
+      shareDir: tmpDir,
+      nodePrefixDir: tmpDir,
+      manifestPath,
+      settingsPath,
+      nodeBin: process.execPath,
+      kcBin: "/usr/local/bin/kc",
+      kcService: "nonexistent-kc-svc",
+    };
+
+    const res = await exportRaycastBundleAsync(outPath, paths);
+    assert.equal(res.exportedCount, 2);
+    assert.equal(fs.statSync(outPath).mode & 0o777, 0o600);
+    const doc = JSON.parse(fs.readFileSync(outPath, "utf8"));
+    assert.equal(doc.mcpServers.whois.command, path.join(binDir, "whois-mcp"));
+    assert.equal(doc.mcpServers.shodan.command, "/usr/local/bin/kc");
+    assert.deepEqual(doc.mcpServers.shodan.args, ["exec", "SHODAN_API_KEY", "--", path.join(binDir, "shodan-mcp")]);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("analyzeMcpProcessesFromPs detects parent host apps, multi-host duplicates, and hides raw command args", () => {
+  const fakePs = [
+    "  100     1 120000  1.2 02:10:00 /Applications/Cursor.app/Contents/MacOS/Cursor",
+    "  200     1 150000  2.0 01:05:00 /Applications/Windsurf.app/Contents/MacOS/Windsurf",
+    "  301   100   2048  0.0 02:09:50 /bin/sh /Users/dev/.local/bin/shodan-mcp",
+    "  302   301  61440  0.4 02:09:50 /opt/homebrew/bin/node /Users/dev/.local/share/mcp-servers/node/node_modules/@burtthecoder/mcp-shodan/dist/index.js --token=NEVER_LEAK",
+    "  401   200  51200  0.1 01:04:50 /opt/homebrew/bin/node /Users/dev/.local/share/mcp-servers/node/node_modules/@burtthecoder/mcp-shodan/dist/index.js",
+    "  501   100  40960  0.0 02:09:00 /Users/dev/.local/share/uv/tools/markitdown-mcp/bin/python /Users/dev/.local/bin/markitdown-mcp",
+  ].join("\n");
+
+  const rep = analyzeMcpProcessesFromPs(
+    fakePs,
+    new Set(["shodan-mcp", "markitdown-mcp"]),
+    "/Users/dev/.local/bin",
+  );
+  assert.equal(rep.totalProcesses, 3);
+  assert.equal(rep.duplicateGroups, 1);
+  assert.equal(rep.reclaimableDuplicateMb, 50);
+
+  const shodanRows = rep.processes.filter((p) => p.serverName === "shodan-mcp");
+  assert.equal(shodanRows.length, 2);
+  assert.equal(shodanRows[0].isDuplicate, true);
+  assert.equal(shodanRows[0].hostApp, "Cursor");
+  assert.equal(shodanRows[0].rssMb, 60);
+
+  const serialized = JSON.stringify(rep);
+  assert.ok(!serialized.includes("NEVER_LEAK"), "Raw command arguments must never appear in process report");
 });

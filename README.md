@@ -4,14 +4,14 @@
 
 <br>
 
-<a href="CHANGELOG.md"><img src="docs/assets/badges/version.svg" alt="version 2.0.0"></a>
+<a href="CHANGELOG.md"><img src="docs/assets/badges/version.svg" alt="version 2.1.0"></a>
 <a href="#quick-start"><img src="docs/assets/badges/status.svg" alt="status: stable"></a>
-<a href="#tests"><img src="docs/assets/badges/tests.svg" alt="tests: 11/11 passing"></a>
+<a href="#tests"><img src="docs/assets/badges/tests.svg" alt="tests: 14/14 passing"></a>
 <a href="LICENSE"><img src="docs/assets/badges/license.svg" alt="license: MIT"></a>
 
 ### Stop running `npx -y` on every boot and hitting macOS TCC `Operation not permitted` errors.
 
-[Why I built this](#why-i-built-this) · [What you get](#what-you-get) · [Quick start](#quick-start) · [Raycast Extension](#raycast-extension) · [Optional Keychain Companion](#optional-keychain-companion) · [Architecture & Security](ARCHITECTURE.md) · [Tests](#tests)
+[Why I built this](#why-i-built-this) · [What you get](#what-you-get) · [Quick start](#quick-start) · [Raycast Extension](#raycast-extension) · [Optional Keychain Companion](#optional-keychain-companion) · [Roadmap](#roadmap) · [Architecture](ARCHITECTURE.md) · [Tests](#tests)
 
 </div>
 
@@ -69,28 +69,29 @@ npm install && npm run build
 ### Core Workflow
 
 ```bash
-# 1. Install a server once, verify its handshake, and register it across your MCP clients
+# 1. Paste any README JSON/JSONC block directly from your clipboard (or add explicitly)
+pbpaste | mcp-box paste
 mcp-box add whois --npm @bharathvaj/whois-mcp
 mcp-box add pandoc --uv mcp-pandoc --with "mcp<2"
 
-# 2. Inspect managed servers, secret status, and active client placements
+# 2. Export all managed servers in one zero-secret bundle for Raycast 'Import MCP Servers'
+mcp-box export-raycast
+
+# 3. Monitor active MCP RAM footprint, spot multi-host duplicates, and free memory
+mcp-box ps
+mcp-box kill --duplicates
+
+# 4. Inspect managed servers, secret status, and active client placements
 mcp-box list
 
-# 3. Enable or disable an existing server in a specific client
-mcp-box toggle-client whois cursor --enable
-
-# 4. Run parallel JSON-RPC initialize handshakes + config drift audit
+# 5. Run parallel JSON-RPC initialize handshakes + config drift audit
 mcp-box doctor
 
-# 5. Automatically adopt legacy `npx -y` entries found in client configs
-mcp-box audit
-mcp-box adopt
+# 6. Automatically adopt legacy `npx -y` entries found in client configs
+mcp-box audit && mcp-box adopt
 
-# 6. Upgrade all managed npm & uv packages on your own schedule
+# 7. Upgrade all managed npm & uv packages on your own schedule
 mcp-box upgrade
-
-# 7. Cleanly remove a server from clients, ~/.local/bin, and manifest.json
-mcp-box remove whois
 ```
 
 ### Customizing Client Config Paths (`~/.config/mcp-box/settings.json`)
@@ -125,8 +126,10 @@ Out of the box, `mcp-box` detects standard Cursor, VS Code, and Windsurf paths. 
 
 `raycast-extension/` embeds the exact same TypeScript engine as the CLI (no external Python or shell script prerequisites) and uses `LocalStorage` warm caching for instant `0 ms` rendering:
 
-- **Manage Local MCP Servers**: filter by runtime (`npm`, `uv`, `staged`, or active), test live JSON-RPC handshakes (`Enter`), toggle MCP hosts (`Cmd+1..5`), and copy Raycast MCP arguments (`Cmd+Shift+C`).
-- **Add Local MCP Server**: single form to install and register a new `npm` or `uv` MCP server.
+- **Manage Local MCP Servers**: filter by runtime (`npm`, `uv`, `staged`, or active), test live JSON-RPC handshakes (`Enter`), toggle MCP hosts (`Cmd+1..5`), export all servers in 1 click for Raycast `Import MCP Servers` (`Cmd+E`), and copy single server arguments (`Cmd+Shift+C`).
+- **Import MCP from README JSON**: paste any `"mcpServers": { ... }` snippet from a GitHub README; `mcp-box` installs the `npx`/`uvx` package locally and promotes secret keys to Keychain references automatically.
+- **Running MCP Processes & RAM**: inspect every live MCP process on your Mac, identify which host app spawned it, highlight multi-host duplicates, and terminate (`SIGTERM` / `SIGKILL`) runaway or duplicate instances.
+- **Add Local MCP Server**: guided form to install and register a new `npm` or `uv` MCP server.
 - **Doctor & Upgrade Local MCPs**: parallel health report and one-keystroke package upgrade (`Cmd+U`).
 
 ```bash
@@ -144,13 +147,23 @@ When an MCP server requires an API token (`mcp-box add shodan --npm @burtthecode
 2. checks secret presence in a single non-decrypting Keychain pass;
 3. links `Cmd+K` in the Raycast extension directly to `kc-keychain` via Raycast's cross-extension `launchCommand` API.
 
+## Roadmap
+
+- [x] **Paste README JSON/JSONC Importer (`v2.1`)**: convert copied `npx` / `uvx` README snippets into local binaries and Keychain secret references in one step.
+- [x] **1-Click Raycast Bundle Export (`v2.1`)**: generate a zero-secret `mcpServers` bundle ready for Raycast's native `Import MCP Servers` command.
+- [x] **Live Process, Duplicate & RAM Monitor (`v2.1`)**: detect duplicate MCP servers spawned across multiple host apps and reclaim memory (`mcp-box ps` / `mcp-box kill`).
+- [ ] **Tool-Poisoning & Rug-Pull Lockfile (`v2.2`)**: pin SHA-256 hashes of `tools/list` schemas and descriptions at install time and alert in `mcp-box doctor` if a package update silently alters tool instructions.
+- [ ] **Zero-Docker Native OS Sandboxing (`v2.2`)**: optional `--sandbox` wrapper flag generating a minimal macOS `sandbox-exec` profile that blocks third-party MCP servers from reading `~/.ssh`, `~/.aws`, or `~/.gnupg`.
+- [ ] **Virtual Profiles (`v2.3`)**: group servers into named profiles (`work`, `lab`, `minimal`) to switch active toolsets in one command.
+- [ ] **Homebrew Tap & Raycast Store Publication**: `brew install Fulv1/tap/mcp-box` and official `raycast/extensions` release.
+
 ## Tests
 
 ```bash
 npm test
 ```
 
-Eleven unit and integration tests cover surgical TOML round-trips, multi-line arrays, JSON / VS Code / TOML client syncing, wrapper unwrapping, plaintext `--env` rejection, drift auditing, noisy-banner rejection, and live parallel JSON-RPC `initialize` probing.
+Fourteen unit and integration tests cover surgical TOML round-trips, multi-line arrays, JSON / VS Code / TOML client syncing, README JSONC snippet parsing, Raycast bundle export, live `ps` duplicate detection, drift auditing, noisy-banner rejection, and parallel JSON-RPC `initialize` probing.
 
 ---
 

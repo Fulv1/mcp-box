@@ -2,7 +2,7 @@
   "$schema": "https://www.raycast.com/schemas/extension.json",
   "name": "mcp-box",
   "title": "MCP Box",
-  "description": "Install local MCP servers once outside TCC-restricted folders, verify JSON-RPC handshakes, and synchronize client configs.",
+  "description": "Install local MCP servers once outside TCC-restricted folders, paste README snippets, monitor RAM/duplicates, and sync clients.",
   "icon": "mcp-plug-icon.png",
   "author": "Fulv1",
   "categories": [
@@ -39,7 +39,21 @@
       "name": "manage-mcps",
       "title": "Manage Local MCP Servers",
       "subtitle": "MCP Box",
-      "description": "Inspect managed MCP servers, verify handshake health, and toggle active MCP host configurations.",
+      "description": "Inspect managed MCP servers, export 1-click Raycast bundles, test handshakes, and toggle active MCP hosts.",
+      "mode": "view"
+    },
+    {
+      "name": "paste-mcp",
+      "title": "Import MCP from README JSON",
+      "subtitle": "MCP Box",
+      "description": "Paste any npx or uvx MCP JSON snippet from a GitHub README to install it locally and extract secret keys to Keychain.",
+      "mode": "view"
+    },
+    {
+      "name": "running-mcps",
+      "title": "Running MCP Processes & RAM",
+      "subtitle": "MCP Box",
+      "description": "Inspect active MCP processes, RAM/CPU usage, multi-host duplicates, and terminate idle or runaway servers.",
       "mode": "view"
     },
     {

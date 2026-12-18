@@ -7,6 +7,10 @@ import {
   auditClientDrift,
   buildStdioServerEntry,
   doctorAsync,
+  exportRaycastBundleAsync,
+  importReadmeSnippetAsync,
+  inspectProcessesAsync,
+  killProcessesAsync,
   listManagedServersAsync,
   loadManifest,
   removeServerSync,
@@ -17,13 +21,18 @@ import {
   upgradeAllAsync,
 } from "./core/engine.js";
 
-export const MCP_BOX_VERSION = "2.0.0";
+export const MCP_BOX_VERSION = "2.1.0";
 
 const HELP_TEXT = `mcp-box ${MCP_BOX_VERSION} - Local MCP package manager, parallel health doctor & client configurator
 
 Commands:
   mcp-box list [--json]                  List managed MCP servers, secret presence & active clients
   mcp-box add <name> [options] [--json]  Install npm/uv MCP server, test handshake & register in clients
+  mcp-box paste [--file <p>] [--to ...]  Import npx/uvx server(s) from a pasted README JSON/JSONC snippet
+  mcp-box export-raycast [--out <path>]  Generate zero-secret bundle for Raycast 'Import MCP Servers'
+  mcp-box ps [--duplicates] [--json]     Inspect live MCP processes, RAM usage, host apps & duplicates
+  mcp-box kill <name|--pid N|--duplicates> [--force]
+                                         Terminate running MCP server process(es) or duplicate instances
   mcp-box remove <name> [options]        Remove server from clients, wrapper dir & manifest
   mcp-box toggle-client <name> <client>  Enable or disable an existing managed server in one client
   mcp-box rewrap                         Regenerate wrapper executables from manifest.json (offline)
@@ -45,6 +54,16 @@ Options for 'mcp-box add <name>':
   --to <clients>                         Comma-separated client IDs (or 'none')
   --no-prompt                            Skip interactive 'kc set' prompt if a secret is missing
 `;
+
+function readStdinText(): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let buf = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (c: string) => { buf += c; });
+    process.stdin.on("end", () => resolve(buf));
+    process.stdin.on("error", reject);
+  });
+}
 
 function parseAddFlags(rest: string[]) {
   const name = rest[0];
@@ -138,6 +157,104 @@ export async function runCli(argv = process.argv.slice(2)): Promise<number> {
       return 0;
     }
 
+    if (cmd === "paste" || (cmd === "add" && rest.includes("--paste"))) {
+      const fileIdx = rest.indexOf("--file");
+      const toIdx = rest.indexOf("--to");
+      const targetClientIds =
+        toIdx >= 0 && rest[toIdx + 1]
+          ? rest[toIdx + 1] === "none"
+            ? []
+            : rest[toIdx + 1]!.split(",").map((s) => s.trim()).filter(Boolean)
+          : undefined;
+
+      let rawSnippet = "";
+      if (fileIdx >= 0 && rest[fileIdx + 1]) {
+        rawSnippet = fs.readFileSync(rest[fileIdx + 1]!, "utf8");
+      } else if (!process.stdin.isTTY) {
+        rawSnippet = await readStdinText();
+      } else if (process.platform === "darwin") {
+        const pb = spawnSync("/usr/bin/pbpaste", { encoding: "utf8" });
+        rawSnippet = pb.stdout || "";
+      } else {
+        throw new Error("Pipe a JSON snippet over stdin or pass --file <path>.");
+      }
+
+      const imported = await importReadmeSnippetAsync(rawSnippet, targetClientIds, paths);
+      if (asJson) {
+        console.log(JSON.stringify({ ok: true, imported }));
+      } else {
+        for (const r of imported) {
+          console.log(`  imported ${r.name} (${r.wrapper}) -> enabled in: ${r.updatedClients.join(", ") || "manifest only"}`);
+          if (r.missingSecrets.length > 0) {
+            console.log(`    store required secret(s) in Keychain: kc set ${r.missingSecrets[0]} --mcp-only`);
+          }
+        }
+      }
+      return 0;
+    }
+
+    if (cmd === "export-raycast") {
+      const outIdx = rest.indexOf("--out");
+      const customOut = outIdx >= 0 ? rest[outIdx + 1] : undefined;
+      const res = await exportRaycastBundleAsync(customOut, paths);
+      if (asJson) {
+        console.log(JSON.stringify({ ok: true, ...res }));
+      } else {
+        console.log(`Exported ${res.exportedCount} MCP server(s) to ${res.outPath}`);
+        console.log(`Next step in Raycast: run 'Import MCP Servers' and select ${res.outPath}`);
+      }
+      return 0;
+    }
+
+    if (cmd === "ps") {
+      const dupOnly = rest.includes("--duplicates");
+      const rep = await inspectProcessesAsync(paths);
+      const rows = dupOnly ? rep.processes.filter((p) => p.isDuplicate) : rep.processes;
+      if (asJson) {
+        console.log(JSON.stringify({ ...rep, processes: rows }));
+        return 0;
+      }
+      console.log(
+        `MCP Processes: ${rep.totalProcesses} active (${rep.totalRssMb} MB total` +
+          (rep.duplicateGroups > 0 ? `, ${rep.duplicateGroups} duplicate group(s) = ~${rep.reclaimableDuplicateMb} MB extra` : "") +
+          ")",
+      );
+      if (rows.length === 0) {
+        console.log("  no matching MCP processes running");
+        return 0;
+      }
+      console.log(`${"PID".padStart(7)}  ${"SERVER".padEnd(28)} ${"HOST APP".padEnd(20)} ${"RAM".padStart(8)}  ${"CPU".padStart(5)}  ${"ELAPSED".padEnd(10)} STATUS`);
+      console.log("-".repeat(92));
+      for (const p of rows) {
+        const dupBadge = p.isDuplicate ? `DUPLICATE (${p.instanceCount}x)` : "ok";
+        console.log(
+          `${String(p.pid).padStart(7)}  ${p.serverName.padEnd(28)} ${p.hostApp.padEnd(20)} ${(p.rssMb.toFixed(1) + " MB").padStart(8)}  ${(p.cpuPercent.toFixed(1) + "%").padStart(5)}  ${p.elapsed.padEnd(10)} ${dupBadge}`,
+        );
+      }
+      return 0;
+    }
+
+    if (cmd === "kill") {
+      const force = rest.includes("--force") || rest.includes("-9");
+      const duplicatesOnly = rest.includes("--duplicates");
+      const pidIdx = rest.indexOf("--pid");
+      const pid = pidIdx >= 0 && rest[pidIdx + 1] ? Number(rest[pidIdx + 1]) : undefined;
+      const serverName = !duplicatesOnly && pid === undefined ? rest.find((a) => !a.startsWith("-")) : undefined;
+      if (!duplicatesOnly && pid === undefined && !serverName) {
+        throw new Error("Usage: mcp-box kill <serverName | --pid <N> | --duplicates> [--force]");
+      }
+      const res = await killProcessesAsync({ pid, serverName, duplicatesOnly, force }, paths);
+      if (asJson) {
+        console.log(JSON.stringify({ ok: true, ...res }));
+      } else {
+        for (const k of res.killed) {
+          console.log(`  terminated PID ${k.pid} (${k.serverName} under ${k.hostApp}, ~${k.rssMb} MB)`);
+        }
+        if (res.killed.length === 0) console.log("  no matching MCP processes to terminate");
+      }
+      return 0;
+    }
+
     if (cmd === "rewrap") {
       const res = rewrapNpmServers(loadManifest(paths), paths);
       for (const sk of res.skipped) {
@@ -221,7 +338,6 @@ export async function runCli(argv = process.argv.slice(2)): Promise<number> {
       if (!asJson && !parsed.noPrompt && process.stdin.isTTY && paths.kcBin && parsed.secrets.length > 0) {
         for (const s of parsed.secrets) {
           const src = s.includes("=") ? s.split("=", 2)[1]! : s;
-          // Prompt interactively via kc set if missing
           const check = spawnSync("/usr/bin/security", ["find-generic-password", "-s", paths.kcService, "-a", src], { stdio: "ignore" });
           if (check.status !== 0) {
             spawnSync(paths.kcBin, ["set", src, "--mcp-only"], { stdio: "inherit" });
