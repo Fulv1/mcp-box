@@ -313,3 +313,40 @@ test("doctorAsync reports MISSING cleanly when wrapper binary does not exist on 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("probeHandshakeAsync rejects noisy stdout banners that exit without valid JSON-RPC response", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mcpbox-noisy-"));
+  try {
+    const binDir = path.join(tmpDir, "bin");
+    fs.mkdirSync(binDir, { recursive: true });
+    const noisySrv = path.join(binDir, "noisy-mcp");
+    fs.writeFileSync(
+      noisySrv,
+      `#!${process.execPath}
+process.stdout.write("Starting server banner...\\n");
+process.exit(1);
+`,
+      { mode: 0o755 },
+    );
+    const manifestPath = path.join(tmpDir, "manifest.json");
+    const settingsPath = path.join(tmpDir, "settings.json");
+    fs.writeFileSync(manifestPath, JSON.stringify({ npm: { "noisy-mcp": { package: "noisy-mcp" } } }));
+    fs.writeFileSync(settingsPath, JSON.stringify({ clients: {} }));
+    const paths = {
+      home: tmpDir,
+      binDir,
+      shareDir: tmpDir,
+      nodePrefixDir: tmpDir,
+      manifestPath,
+      settingsPath,
+      nodeBin: process.execPath,
+      kcBin: null,
+      kcService: "mac-env",
+    };
+    const rep = await doctorAsync("noisy-mcp", paths);
+    assert.equal(rep.ok, false);
+    assert.equal(rep.results[0].status, "FAILED");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

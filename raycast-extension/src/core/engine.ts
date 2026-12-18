@@ -463,8 +463,14 @@ export async function probeHandshakeAsync(
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
       buf += chunk;
-      if (buf.includes("\n")) {
-        finish(buf.trim().length > 0);
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop() ?? "";
+      for (const l of lines) {
+        const trimmed = l.trim();
+        if (trimmed.startsWith("{") && trimmed.includes('"jsonrpc"') && (trimmed.includes('"result"') || trimmed.includes('"error"'))) {
+          finish(true);
+          return;
+        }
       }
     });
     child.on("error", () => finish(false));

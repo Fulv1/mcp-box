@@ -2,8 +2,8 @@
   <title>mcp-box: Local MCP package manager, health doctor, and multi-client configurator</title>
   <defs>
     <radialGradient id="glow_r" cx="84%" cy="22%" r="62%">
-      <stop offset="0%" stop-color="#1D4ED8" stop-opacity="0.45"/>
-      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.12"/>
+      <stop offset="0%" stop-color="#2563EB" stop-opacity="0.45"/>
+      <stop offset="55%" stop-color="#6366F1" stop-opacity="0.12"/>
       <stop offset="100%" stop-color="#071526" stop-opacity="0"/>
     </radialGradient>
     <radialGradient id="glow_l" cx="8%" cy="95%" r="48%">
@@ -12,24 +12,24 @@
     </radialGradient>
     <linearGradient id="crest_b" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#67E8F9"/>
-      <stop offset="100%" stop-color="#00B4D8"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
     </linearGradient>
     <linearGradient id="wave_b" x1="0.1" y1="0" x2="0.9" y2="1">
-      <stop offset="0%" stop-color="#3B82F6"/>
-      <stop offset="100%" stop-color="#1D4ED8"/>
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#2563EB"/>
     </linearGradient>
     <linearGradient id="rail" gradientUnits="userSpaceOnUse" x1="120" y1="254" x2="960" y2="254">
       <stop offset="0%" stop-color="#67E8F9"/>
       <stop offset="52%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#6366F1"/>
     </linearGradient>
     <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse">
       <circle cx="1.5" cy="1.5" r="1.1" fill="#E2E8F0" fill-opacity="0.07"/>
     </pattern>
     <clipPath id="card"><rect width="1280" height="320" rx="18"/></clipPath>
-    <clipPath id="sky_m"><path d="M 0 0 L 200 0 L 200 63 C 148 63, 98 76, 16 121 L 0 130 Z"/></clipPath>
-    <clipPath id="sea_m"><path d="M 0 136 L 16 127 C 98 82, 148 69, 200 69 L 200 200 L 0 200 Z"/></clipPath>
-    <clipPath id="orb_m"><circle cx="102" cy="104" r="74"/></clipPath>
+    <clipPath id="sky_m"><path d="M 0 0 L 200 0 L 200 72 C 148 72, 96 86, 16 126 L 0 134 Z"/></clipPath>
+    <clipPath id="sea_m"><path d="M 0 140 L 16 132 C 96 92, 148 78, 200 78 L 200 200 L 0 200 Z"/></clipPath>
+    <clipPath id="orb_m"><circle cx="100" cy="105" r="72"/></clipPath>
   </defs>
   <style>
     .t { font: 700 52px 'IBM Plex Sans','Segoe UI',Helvetica,Arial,sans-serif; fill:#F8FAFC; letter-spacing:-0.6px }
@@ -44,17 +44,18 @@
     <rect width="1280" height="320" fill="url(#glow_l)"/>
     <rect x="1" y="1" width="1278" height="318" rx="17" fill="none" stroke="#67E8F9" stroke-opacity="0.18" stroke-width="1.5"/>
 
-    <g transform="translate(1046, 36) scale(0.82)">
-      <circle cx="102" cy="104" r="84" fill="#071526" fill-opacity="0.65" stroke="#67E8F9" stroke-opacity="0.22" stroke-width="1.5"/>
+    <!-- Horizon-Immerge Dual-Prong Connector Emblem -->
+    <g transform="translate(1048, 36) scale(0.84)">
+      <circle cx="100" cy="105" r="84" fill="#071526" fill-opacity="0.65" stroke="#67E8F9" stroke-opacity="0.22" stroke-width="1.5"/>
       <g clip-path="url(#sky_m)">
-        <g transform="translate(5, 0) skewX(-8)">
-          <path fill="url(#crest_b)" d="M 66 48 Q 66 34 80 34 L 142 34 Q 155 34 155 47 Q 155 60 142 60 L 93 60 L 93 92 L 130 92 Q 142 92 142 104 Q 142 116 130 116 L 93 116 L 93 205 L 66 205 Z"/>
+        <g transform="translate(3, 0) skewX(-5)">
+          <path fill="url(#crest_b)" d="M 70 68 L 70 33 Q 70 24 79 24 Q 88 24 88 33 L 88 68 L 112 68 L 112 33 Q 112 24 121 24 Q 130 24 130 33 L 130 68 L 138 68 Q 150 68 150 80 L 150 114 Q 150 132 132 132 L 113 132 L 113 195 L 87 195 L 87 132 L 68 132 Q 50 132 50 114 L 50 80 Q 50 68 62 68 Z"/>
         </g>
       </g>
       <g clip-path="url(#orb_m)">
         <g clip-path="url(#sea_m)">
-          <g transform="translate(5, 0) skewX(-8)">
-            <path fill-rule="evenodd" fill="url(#wave_b)" d="M -40 -20 L 240 -20 L 240 220 L -40 220 Z M 66 48 Q 66 34 80 34 L 142 34 Q 155 34 155 47 Q 155 60 142 60 L 93 60 L 93 92 L 130 92 Q 142 92 142 104 Q 142 116 130 116 L 93 116 L 93 205 L 66 205 Z"/>
+          <g transform="translate(3, 0) skewX(-5)">
+            <path fill-rule="evenodd" fill="url(#wave_b)" d="M -40 -20 L 240 -20 L 240 220 L -40 220 Z M 70 68 L 70 33 Q 70 24 79 24 Q 88 24 88 33 L 88 68 L 112 68 L 112 33 Q 112 24 121 24 Q 130 24 130 33 L 130 68 L 138 68 Q 150 68 150 80 L 150 114 Q 150 132 132 132 L 113 132 L 113 195 L 87 195 L 87 132 L 68 132 Q 50 132 50 114 L 50 80 Q 50 68 62 68 Z"/>
           </g>
         </g>
       </g>
@@ -69,7 +70,7 @@
     <line x1="120" y1="254" x2="960" y2="254" stroke="url(#rail)" stroke-width="3" stroke-dasharray="14 8"/>
     <circle cx="120" cy="254" r="8" fill="#071526" stroke="#67E8F9" stroke-width="3"/>
     <circle cx="330" cy="254" r="8" fill="#071526" stroke="#38BDF8" stroke-width="3"/>
-    <circle cx="540" cy="254" r="8" fill="#071526" stroke="#3B82F6" stroke-width="3"/>
+    <circle cx="540" cy="254" r="8" fill="#071526" stroke="#6366F1" stroke-width="3"/>
     <circle cx="750" cy="254" r="8" fill="#071526" stroke="#2563EB" stroke-width="3"/>
     <circle cx="960" cy="254" r="8" fill="#071526" stroke="#67E8F9" stroke-width="3"/>
     <text x="120" y="286" text-anchor="middle" class="lbl">Install Once</text>

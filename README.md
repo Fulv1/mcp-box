@@ -6,7 +6,7 @@
 
 <a href="CHANGELOG.md"><img src="docs/assets/badges/version.svg" alt="version 2.0.0"></a>
 <a href="#quick-start"><img src="docs/assets/badges/status.svg" alt="status: stable"></a>
-<a href="#tests"><img src="docs/assets/badges/tests.svg" alt="tests: 10/10 passing"></a>
+<a href="#tests"><img src="docs/assets/badges/tests.svg" alt="tests: 11/11 passing"></a>
 <a href="LICENSE"><img src="docs/assets/badges/license.svg" alt="license: MIT"></a>
 
 ### Stop running `npx -y` on every boot and hitting macOS TCC `Operation not permitted` errors.
@@ -150,7 +150,7 @@ When an MCP server requires an API token (`mcp-box add shodan --npm @burtthecode
 npm test
 ```
 
-Ten unit and integration tests cover surgical TOML round-trips, multi-line arrays, JSON / VS Code / TOML client syncing, wrapper unwrapping, plaintext `--env` rejection, drift auditing, and live parallel JSON-RPC `initialize` probing.
+Eleven unit and integration tests cover surgical TOML round-trips, multi-line arrays, JSON / VS Code / TOML client syncing, wrapper unwrapping, plaintext `--env` rejection, drift auditing, noisy-banner rejection, and live parallel JSON-RPC `initialize` probing.
 
 ---
 

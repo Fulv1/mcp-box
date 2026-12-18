@@ -1,4 +1,10 @@
 #!/bin/sh
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
-DIR="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+TARGET="$0"
+while [ -L "$TARGET" ]; do
+  LINK_DIR="$(CDPATH= cd -- "$(dirname -- "$TARGET")" && pwd)"
+  TARGET="$(readlink "$TARGET")"
+  case "$TARGET" in /*) ;; *) TARGET="${LINK_DIR}/${TARGET}" ;; esac
+done
+DIR="$(CDPATH= cd -- "$(dirname -- "$TARGET")/.." && pwd)"
 exec node "${DIR}/dist/cli.js" "$@"

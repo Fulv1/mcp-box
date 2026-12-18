@@ -6,37 +6,54 @@
     </linearGradient>
     <linearGradient id="crest_mb" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="#67E8F9"/>
-      <stop offset="100%" stop-color="#00B4D8"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
     </linearGradient>
     <linearGradient id="wave_mb" x1="0.1" y1="0" x2="0.9" y2="1">
-      <stop offset="0%" stop-color="#3B82F6"/>
-      <stop offset="100%" stop-color="#1D4ED8"/>
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#2563EB"/>
     </linearGradient>
     <clipPath id="card_mb">
       <rect x="8" y="8" width="184" height="184" rx="42"/>
     </clipPath>
     <clipPath id="sky_mb">
-      <path d="M 0 0 L 200 0 L 200 63 C 148 63, 98 76, 16 121 L 0 130 Z"/>
+      <path d="M 0 0 L 200 0 L 200 72 C 148 72, 96 86, 16 126 L 0 134 Z"/>
     </clipPath>
     <clipPath id="sea_mb">
-      <path d="M 0 136 L 16 127 C 98 82, 148 69, 200 69 L 200 200 L 0 200 Z"/>
+      <path d="M 0 140 L 16 132 C 96 92, 148 78, 200 78 L 200 200 L 0 200 Z"/>
     </clipPath>
     <clipPath id="orb_mb">
-      <circle cx="102" cy="104" r="72"/>
+      <circle cx="100" cy="105" r="72"/>
     </clipPath>
   </defs>
   <g clip-path="url(#card_mb)">
     <rect x="8" y="8" width="184" height="184" fill="url(#bg_mb)"/>
     <rect x="8.75" y="8.75" width="182.5" height="182.5" rx="41.25" fill="none" stroke="#67E8F9" stroke-opacity="0.25" stroke-width="1.5"/>
+
+    <!-- Positive Ice-Cyan Symmetrical Dual-Prong MCP Connector above horizon -->
     <g clip-path="url(#sky_mb)">
-      <g transform="translate(5, 0) skewX(-8)">
-        <path fill="url(#crest_mb)" d="M 66 48 Q 66 34 80 34 L 142 34 Q 155 34 155 47 Q 155 60 142 60 L 93 60 L 93 92 L 130 92 Q 142 92 142 104 Q 142 116 130 116 L 93 116 L 93 205 L 66 205 Z"/>
+      <g transform="translate(3, 0) skewX(-5)">
+        <path fill="url(#crest_mb)" d="
+          M 70 68 L 70 33 Q 70 24 79 24 Q 88 24 88 33 L 88 68
+          L 112 68 L 112 33 Q 112 24 121 24 Q 130 24 130 33 L 130 68
+          L 138 68 Q 150 68 150 80 L 150 114 Q 150 132 132 132
+          L 113 132 L 113 195 L 87 195 L 87 132 L 68 132
+          Q 50 132 50 114 L 50 80 Q 50 68 62 68 Z
+        "/>
       </g>
     </g>
+
+    <!-- Negative-Space Connector Housing + Cord carved out of Indigo-Cobalt Wave -->
     <g clip-path="url(#orb_mb)">
       <g clip-path="url(#sea_mb)">
-        <g transform="translate(5, 0) skewX(-8)">
-          <path fill-rule="evenodd" fill="url(#wave_mb)" d="M -40 -20 L 240 -20 L 240 220 L -40 220 Z M 66 48 Q 66 34 80 34 L 142 34 Q 155 34 155 47 Q 155 60 142 60 L 93 60 L 93 92 L 130 92 Q 142 92 142 104 Q 142 116 130 116 L 93 116 L 93 205 L 66 205 Z"/>
+        <g transform="translate(3, 0) skewX(-5)">
+          <path fill-rule="evenodd" fill="url(#wave_mb)" d="
+            M -40 -20 L 240 -20 L 240 220 L -40 220 Z
+            M 70 68 L 70 33 Q 70 24 79 24 Q 88 24 88 33 L 88 68
+            L 112 68 L 112 33 Q 112 24 121 24 Q 130 24 130 33 L 130 68
+            L 138 68 Q 150 68 150 80 L 150 114 Q 150 132 132 132
+            L 113 132 L 113 195 L 87 195 L 87 132 L 68 132
+            Q 50 132 50 114 L 50 80 Q 50 68 62 68 Z
+          "/>
         </g>
       </g>
     </g>
