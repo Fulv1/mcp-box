@@ -1,0 +1,310 @@
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { upsertServerInTarget } from "./core/clients.js";
+import {
+  addServerAsync,
+  auditClientDrift,
+  buildStdioServerEntry,
+  doctorAsync,
+  listManagedServersAsync,
+  loadManifest,
+  removeServerSync,
+  resolveEnginePaths,
+  rewrapNpmServers,
+  saveManifest,
+  toggleClientSync,
+  upgradeAllAsync,
+} from "./core/engine.js";
+
+export const MCP_BOX_VERSION = "2.0.0";
+
+const HELP_TEXT = `mcp-box ${MCP_BOX_VERSION} - Local MCP package manager, parallel health doctor & client configurator
+
+Commands:
+  mcp-box list [--json]                  List managed MCP servers, secret presence & active clients
+  mcp-box add <name> [options] [--json]  Install npm/uv MCP server, test handshake & register in clients
+  mcp-box remove <name> [options]        Remove server from clients, wrapper dir & manifest
+  mcp-box toggle-client <name> <client>  Enable or disable an existing managed server in one client
+  mcp-box rewrap                         Regenerate wrapper executables from manifest.json (offline)
+  mcp-box upgrade [--json]               Upgrade npm & uv packages, re-stage git sources & rewrap
+  mcp-box doctor [name] [--json]         Parallel JSON-RPC initialize handshakes + config drift audit
+  mcp-box audit [--json]                 Flag cold npx/uvx or ~/Documents paths in client configs
+  mcp-box adopt                          Install npx packages flagged by audit & rewrite configs
+  mcp-box version                        Print mcp-box version
+  mcp-box help                           Show this help message
+
+Options for 'mcp-box add <name>':
+  --npm <pkg> | --uv <pkg>               Package to install (into local share prefix or uv tools)
+  --with <dep>                           Extra dependency for --uv (repeatable, e.g. --with "mcp<2")
+  --bin <bin>                            Binary name inside package when multiple binaries exist
+  --wrapper <w>                          Wrapper filename in ~/.local/bin (default: <name>-mcp)
+  --secret <VAR|DST=SRC>                 Secret injected in RAM via 'kc exec' (repeatable)
+  --arg <val>                            Extra CLI argument passed to the server (repeatable)
+  --env <KEY=VAL>                        Non-secret environment variable (repeatable)
+  --to <clients>                         Comma-separated client IDs (or 'none')
+  --no-prompt                            Skip interactive 'kc set' prompt if a secret is missing
+`;
+
+function parseAddFlags(rest: string[]) {
+  const name = rest[0];
+  if (!name || name.startsWith("-")) {
+    throw new Error("Usage: mcp-box add <name> (--npm <pkg> | --uv <pkg>) [options]");
+  }
+  let runtime: "npm" | "uv" | null = null;
+  let pkg = "";
+  const uvWith: string[] = [];
+  let binName: string | undefined;
+  let wrapper: string | undefined;
+  const secrets: string[] = [];
+  const extraArgs: string[] = [];
+  const envPairs: string[] = [];
+  let targetClientIds: string[] | undefined;
+  let noPrompt = false;
+
+  for (let i = 1; i < rest.length; i++) {
+    const a = rest[i]!;
+    const next = () => {
+      const v = rest[++i];
+      if (v === undefined) throw new Error(`Missing value after ${a}`);
+      return v;
+    };
+    if (a === "--npm") {
+      runtime = "npm";
+      pkg = next();
+    } else if (a === "--uv") {
+      runtime = "uv";
+      pkg = next();
+    } else if (a === "--with") {
+      uvWith.push(next());
+    } else if (a === "--bin") {
+      binName = next();
+    } else if (a === "--wrapper") {
+      wrapper = next();
+    } else if (a === "--secret") {
+      secrets.push(next());
+    } else if (a === "--arg") {
+      extraArgs.push(next());
+    } else if (a === "--env") {
+      envPairs.push(next());
+    } else if (a === "--to") {
+      const raw = next();
+      targetClientIds = raw === "none" ? [] : raw.split(",").map((s) => s.trim()).filter(Boolean);
+    } else if (a === "--no-prompt") {
+      noPrompt = true;
+    } else {
+      throw new Error(`Unknown option: ${a}`);
+    }
+  }
+  if (!runtime || !pkg) {
+    throw new Error("Specify either --npm <package> or --uv <package>.");
+  }
+  return { name, runtime, pkg, uvWith, binName, wrapper, secrets, extraArgs, envPairs, targetClientIds, noPrompt };
+}
+
+export async function runCli(argv = process.argv.slice(2)): Promise<number> {
+  const asJson = argv.includes("--json");
+  const args = argv.filter((a) => a !== "--json");
+  const cmd = args[0] || "list";
+  const rest = args.slice(1);
+  const paths = resolveEnginePaths();
+
+  try {
+    if (cmd === "help" || cmd === "-h" || cmd === "--help") {
+      process.stdout.write(HELP_TEXT);
+      return 0;
+    }
+    if (cmd === "version" || cmd === "-v" || cmd === "--version") {
+      console.log(MCP_BOX_VERSION);
+      return 0;
+    }
+
+    if (cmd === "list") {
+      const data = await listManagedServersAsync(paths);
+      if (asJson) {
+        console.log(JSON.stringify(data));
+        return 0;
+      }
+      for (const s of data.servers) {
+        const active = Object.entries(s.clients)
+          .filter(([, st]) => st.enabled)
+          .map(([cid]) => cid)
+          .join(",") || "-";
+        const uniqSec = [...new Map(s.secrets.map((x) => [x.sourceKey, x])).values()];
+        const secStr = uniqSec.map((x) => `${x.sourceKey}:${x.presentInKeystore ? "ok" : "MISSING"}`).join(",") || "-";
+        const srcDesc = s.package || s.source || s.note || "";
+        console.log(`${s.kind.padEnd(7)} ${s.wrapper.padEnd(26)} [${active.padEnd(24)}] kc:${secStr.padEnd(24)} ${srcDesc}`);
+      }
+      return 0;
+    }
+
+    if (cmd === "rewrap") {
+      const res = rewrapNpmServers(loadManifest(paths), paths);
+      for (const sk of res.skipped) {
+        console.log(`  skip ${sk}: package not installed (run: mcp-box upgrade)`);
+      }
+      console.log(`rewrapped ${res.rewrapped} npm wrappers`);
+      return 0;
+    }
+
+    if (cmd === "upgrade") {
+      if (!asJson) console.log(`Upgrading managed npm & uv MCP packages into ${paths.shareDir}...`);
+      const res = await upgradeAllAsync(paths);
+      if (asJson) {
+        console.log(JSON.stringify(res));
+      } else {
+        console.log(`  npm (${res.npmPackages} packages): ${res.npmOk ? "ok" : "FAILED"}`);
+        console.log(`  uv: ${res.uvSummary}`);
+        if (res.staged.length > 0) console.log(`  staged: ${res.staged.join(", ")}`);
+      }
+      return res.ok ? 0 : 1;
+    }
+
+    if (cmd === "audit") {
+      const { findings } = auditClientDrift(loadManifest(paths), paths);
+      if (asJson) {
+        console.log(JSON.stringify({ ok: findings.length === 0, driftCount: findings.length, findings }));
+      } else {
+        for (const f of findings) console.log(`  DRIFT ${f}`);
+        console.log(findings.length === 0 ? "no drift" : `${findings.length} drift item(s): run 'mcp-box adopt' for npx ones`);
+      }
+      return findings.length === 0 ? 0 : 1;
+    }
+
+    if (cmd === "adopt") {
+      const manifest = loadManifest(paths);
+      const { adoptable } = auditClientDrift(manifest, paths);
+      if (adoptable.length === 0) {
+        console.log("nothing to adopt");
+        return 0;
+      }
+      for (const item of adoptable) {
+        const cleanPkg = item.pkg.startsWith("@")
+          ? `@${item.pkg.slice(1).split("@")[0]}`
+          : item.pkg.split("@")[0]!;
+        const wrapper = `${cleanPkg.split("/").pop()!.replace(/^server-/, "").replace(/^mcp-/, "")}-mcp`;
+        manifest.npm = manifest.npm || {};
+        manifest.npm[wrapper] = manifest.npm[wrapper] || { package: cleanPkg };
+        console.log(`  adopt ${item.serverName}: ${cleanPkg} -> ${wrapper}`);
+      }
+      saveManifest(manifest, paths);
+      await upgradeAllAsync(paths);
+      for (const item of adoptable) {
+        const cleanPkg = item.pkg.startsWith("@")
+          ? `@${item.pkg.slice(1).split("@")[0]}`
+          : item.pkg.split("@")[0]!;
+        const wrapper = `${cleanPkg.split("/").pop()!.replace(/^server-/, "").replace(/^mcp-/, "")}-mcp`;
+        const spec = manifest.npm?.[wrapper] || { package: cleanPkg };
+        upsertServerInTarget(item.target, item.serverName, buildStdioServerEntry(wrapper, spec, paths));
+        console.log(`  rewrote ${item.serverName} in ${path.basename(item.target.filePath)}`);
+      }
+      return 0;
+    }
+
+    if (cmd === "doctor") {
+      const rep = await doctorAsync(rest[0], paths);
+      if (asJson) {
+        console.log(JSON.stringify(rep));
+      } else {
+        for (const r of rep.results) {
+          const sec = (r.latencyMs / 1000).toFixed(1).padStart(4);
+          console.log(`  ${r.ok ? "ok     " : "FAILED "} ${r.wrapper.padEnd(28)} ${sec}s`);
+        }
+        for (const d of rep.drift) console.log(`  DRIFT ${d}`);
+        if (!rest[0]) console.log(rep.ok ? "all good" : `${rep.problems} problem(s)`);
+      }
+      return rep.ok ? 0 : 1;
+    }
+
+    if (cmd === "add") {
+      const parsed = parseAddFlags(rest);
+      if (!asJson && !parsed.noPrompt && process.stdin.isTTY && paths.kcBin && parsed.secrets.length > 0) {
+        for (const s of parsed.secrets) {
+          const src = s.includes("=") ? s.split("=", 2)[1]! : s;
+          // Prompt interactively via kc set if missing
+          const check = spawnSync("/usr/bin/security", ["find-generic-password", "-s", paths.kcService, "-a", src], { stdio: "ignore" });
+          if (check.status !== 0) {
+            spawnSync(paths.kcBin, ["set", src, "--mcp-only"], { stdio: "inherit" });
+          }
+        }
+      }
+      const res = await addServerAsync(parsed, paths);
+      if (asJson) {
+        console.log(JSON.stringify(res));
+      } else {
+        console.log(`  installed ${res.wrapper} -> ${res.wrapperPath}`);
+        if (res.handshakeOk !== null) {
+          console.log(`  handshake: ${res.handshakeOk ? "OK" : "FAILED"} (${res.handshakeMs} ms)`);
+        }
+        if (res.missingSecrets.length > 0) {
+          console.log(`  missing secrets in Keystore: ${res.missingSecrets.join(", ")}`);
+        }
+        if (res.updatedClients.length > 0) {
+          console.log(`  enabled in: ${res.updatedClients.join(", ")}`);
+        }
+        for (const sk of res.skippedClients) {
+          console.log(`  skipped ${sk.client}: ${sk.reason}`);
+        }
+        console.log(`  Raycast MCP -> Command: ${res.raycastSnippet.command} | Arguments: ${JSON.stringify(res.raycastSnippet.arguments)}`);
+      }
+      return 0;
+    }
+
+    if (cmd === "toggle-client") {
+      const srv = rest[0];
+      const cid = rest[1];
+      if (!srv || !cid) throw new Error("Usage: mcp-box toggle-client <name> <client> [--enable|--disable]");
+      const enableFlag = rest.includes("--enable") ? true : rest.includes("--disable") ? false : undefined;
+      const res = toggleClientSync(srv, cid, enableFlag, paths);
+      if (asJson) {
+        console.log(JSON.stringify(res));
+      } else {
+        console.log(`  ${res.name} (${res.wrapper}): ${res.enabled ? "enabled" : "disabled"} in ${res.client}`);
+      }
+      return 0;
+    }
+
+    if (cmd === "remove" || cmd === "rm") {
+      const srv = rest.find((a) => !a.startsWith("-"));
+      if (!srv) throw new Error("Usage: mcp-box remove <name> [--to <clients>] [--keep-package]");
+      const toIdx = rest.indexOf("--to");
+      const targetClientIds =
+        toIdx >= 0 && rest[toIdx + 1]
+          ? rest[toIdx + 1]!.split(",").map((s) => s.trim()).filter(Boolean)
+          : undefined;
+      const keepPackage = rest.includes("--keep-package");
+      const res = removeServerSync(srv, { targetClientIds, keepPackage }, paths);
+      if (asJson) {
+        console.log(JSON.stringify(res));
+      } else {
+        console.log(`  removed ${res.name} from: ${res.removedFrom.join(", ") || "no active clients"}`);
+        if (res.removedManifest) console.log(`  removed wrapper and manifest entry (Keystore secrets kept intact)`);
+      }
+      return 0;
+    }
+
+    process.stderr.write(`mcp-box: unknown command '${cmd}'. Run 'mcp-box help' for usage.\n`);
+    return 2;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (asJson) {
+      console.log(JSON.stringify({ ok: false, error: msg }));
+    } else {
+      process.stderr.write(`mcp-box: ${msg}\n`);
+    }
+    return 1;
+  }
+}
+
+const isMain = (() => {
+  try {
+    const entry = process.argv[1];
+    return Boolean(entry && fs.realpathSync(entry).endsWith(path.join("dist", "cli.js")));
+  } catch {
+    return false;
+  }
+})();
+
+if (isMain) {
+  runCli().then((code) => process.exit(code));
+}

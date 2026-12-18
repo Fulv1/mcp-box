@@ -1,0 +1,15 @@
+# OS and build artifacts
+.DS_Store
+Thumbs.db
+dist/
+node_modules/
+raycast-extension/node_modules/
+raycast-extension/dist/
+npm-debug.log*
+*.bak-*
+
+# Never commit local secrets
+*.env
+*.env.*
+*.pem
+*.key

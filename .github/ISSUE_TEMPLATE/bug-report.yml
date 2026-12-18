@@ -1,0 +1,22 @@
+name: Bug Report
+description: Report a reproducible issue in mcp-box CLI or Raycast extension
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: "**Never include API tokens, secrets, or private file contents in an issue.**"
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: "1. Run `mcp-box ...`\n2. Observe..."
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: OS & Node Version
+      placeholder: "macOS 15.x / Node v22.x"
+    validations:
+      required: true

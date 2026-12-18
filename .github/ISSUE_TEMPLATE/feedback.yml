@@ -1,0 +1,12 @@
+name: Feature or Improvement
+description: Suggest an enhancement or new MCP host adapter
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem & Proposed Solution
+      placeholder: "Describe the workflow and how mcp-box should handle it."
+    validations:
+      required: true

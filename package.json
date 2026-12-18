@@ -1,0 +1,27 @@
+{
+  "name": "mcp-box",
+  "version": "2.0.0",
+  "description": "Local MCP server package manager, parallel health doctor, and multi-client configurator with optional OS Keystore injection.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Fulv1",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Fulv1/mcp-box.git"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "mcp-box": "./bin/mcp-box"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/sync-raycast-core.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test tests/mcp-box.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "22.13.10",
+    "typescript": "5.8.3"
+  }
+}
